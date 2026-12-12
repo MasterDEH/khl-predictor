@@ -203,7 +203,6 @@ def fresh_event(gid):
 
 @st.cache_data(ttl=5, show_spinner=False)
 def poll_live():
-  # Fallback для Cloud: опрос внутри приложения, общий кэш на всех пользователей (≤1 запрос/5 с)
   try:
     r = requests.get(BASE_API + "/events_v2.json", params={"season": 2027, "locale": "ru"},
                      headers=UA, timeout=20)
@@ -212,10 +211,18 @@ def poll_live():
     events = payload.get("events") if isinstance(payload, dict) else payload
     if not isinstance(events, list):
       return {"matches": []}
-    live = [e for e in events if e.get("game_state_key") == "in_progress"][:4]
+    live = [e for e in events if e.get("game_state_key") == "in_progress"][:3]
     matches = []
     for e in live:
-      ev = fresh_event(e["id"]) or e
+      try:
+        d = requests.get(BASE_API + "/event_v2.json", params={"id": e["id"], "locale": "ru"},
+                         headers=UA, timeout=20).json()
+        ev = d.get("event") if isinstance(d, dict) else None
+        if not isinstance(ev, dict) and isinstance(d, dict) and "khl_id" in d:
+          ev = d
+      except Exception:
+        ev = None
+      ev = ev or e
       matches.append({
           "home": (ev.get("team_a") or {}).get("name", "?"),
           "away": (ev.get("team_b") or {}).get("name", "?"),
