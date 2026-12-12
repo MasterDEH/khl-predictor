@@ -1,0 +1,13 @@
+# .streamlit/config.toml
+[theme]
+base = "dark"
+primaryColor = "#22d3ee"
+backgroundColor = "#06121f"
+secondaryBackgroundColor = "#0b1e30"
+textColor = "#e2e8f0"
+
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false
