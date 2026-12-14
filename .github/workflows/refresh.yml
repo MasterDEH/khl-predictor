@@ -1,5 +1,3 @@
-# .github/workflows/refresh.yml — бесплатный воркер обновления: раз в сутки гоняет пайплайн
-# и коммитит свежие данные/модели обратно в репозиторий, откуда их читает Streamlit Cloud.
 name: refresh
 on:
   schedule:
@@ -16,6 +14,11 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
+      - uses: actions/cache@v4
+        with:
+          path: data/raw
+          key: khl-raw-${{ github.run_id }}
+          restore-keys: khl-raw-
       - run: python scripts/refresh.py
       - run: |
           git config user.name "khl-bot"
