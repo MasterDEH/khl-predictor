@@ -5,3 +5,6 @@ __pycache__/
 data/raw/
 data/refresh.log
 data/live.json
+.idea/
+catboost_info/ 
+data/probe/ 
