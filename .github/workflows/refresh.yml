@@ -14,8 +14,14 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
-      - name: refresh current season (statuses, scores, Elo source)
-        run: python scripts/khl_parser.py --seasons 2027 --stages regular --force
+      - uses: actions/cache@v4
+        with:
+          path: data/raw
+          key: khl-raw-${{ github.run_id }}
+          restore-keys: khl-raw-
+      - run: python scripts/prune_cache.py
+      - name: parser (all seasons; old from cache, current re-fetched)
+        run: python scripts/khl_parser.py --seasons 2025 2026 2027 --stages regular
       - run: python scripts/fetch_prematch_odds.py --horizon 14
       - run: python scripts/build_features.py
       - run: python scripts/train_model.py
