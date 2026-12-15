@@ -1,0 +1,24 @@
+name: live
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pandas requests
+      - run: python scripts/live_snapshot.py
+      - run: |
+          git config user.name "khl-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add -f data/live.json
+          git commit -m "live snapshot" || echo "no changes"
+          git pull --rebase origin main
+          git push

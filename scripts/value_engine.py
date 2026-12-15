@@ -1,11 +1,10 @@
-# scripts/value_engine.py
-"""Расчёт ценности ставки: наши вероятности против линии БК.
-ML-линии (П1/П2 с ОТ и Б) в API КХЛ нет — оцениваем её из 3-way линии
-(ничья распределяется пропорционально силам, доля хозяев в ОТ — эмпирическая),
-либо берём вручную введённые коэффициенты БК (приоритет над оценкой).
-PP-рынок («П1 по голам в большинстве») линии в API не имеет вовсе:
-ценность считается только если пользователь ввёл коэффициенты вручную."""
+# scripts/value_engine.py — расчёт ценности ставки: наши вероятности против линии БК.
+# ML-линия (с ОТ/Б) в API КХЛ отсутствует: оцениваем из 3-way линии,
+# либо берём вручную введённые коэффициенты (приоритет).
+# Маржа БК учтена: равновероятный рынок даёт 1.9/1.9 (overround ≈ 1.0526, ~5.3%).
 from __future__ import annotations
+
+ML_OVERROUND = 1.0526  # 1/1.9 + 1/1.9
 
 
 def implied_probs(odds_h, odds_d, odds_a):
@@ -31,7 +30,8 @@ def ml_from_three_way(imp, k_home_ot=0.5):
 
 
 def fair_odds(p):
-  return round(1.0 / p, 2) if isinstance(p, (int, float)) and p > 0 else None
+  # Коэффициент в стиле БК: честная вероятность + маржа (равные шансы -> 1.9/1.9)
+  return round(1.0 / p / ML_OVERROUND, 2) if isinstance(p, (int, float)) and p > 0 else None
 
 
 def edge(prob, implied):
@@ -61,7 +61,6 @@ def recommend(edges: dict, evs: dict, min_edge: float):
 
 
 def row_value(prob_h, prob_a, prob_pp, odds3, manual: dict, k=0.5, min_edge=0.04):
-  """Полный расчёт по одной строке матча. manual — словарь ручных коэффициентов."""
   imp = implied_probs(*odds3)
   mh, ma = manual.get("ml_home"), manual.get("ml_away")
   if isinstance(mh, (int, float)) and isinstance(ma, (int, float)) and mh > 1 and ma > 1:
