@@ -201,28 +201,33 @@ def fresh_event(gid):
   return None
 
 
-@st.cache_data(ttl=5, show_spinner=False)
+@st.cache_data(ttl=10, show_spinner=False)
 def poll_live():
+  now = datetime.now(timezone.utc)
   try:
-    r = requests.get(BASE_API + "/events_v2.json", params={"season": 2027, "locale": "ru"},
-                     headers=UA, timeout=20)
-    r.raise_for_status()
-    payload = r.json()
-    events = payload.get("events") if isinstance(payload, dict) else payload
-    if not isinstance(events, list):
+    g = read_csv(GAMES, ["start_at_utc"])
+    if g.empty:
       return {"matches": []}
-    live = [e for e in events if e.get("game_state_key") == "in_progress"][:3]
+    g["start_at_utc"] = pd.to_datetime(g["start_at_utc"], utc=True)
+    win = g[(g["start_at_utc"] >= now - timedelta(hours=4)) &
+            (g["start_at_utc"] <= now + timedelta(minutes=30))]
     matches = []
-    for e in live:
+    for r in win.itertuples(index=False):
       try:
-        d = requests.get(BASE_API + "/event_v2.json", params={"id": e["id"], "locale": "ru"},
-                         headers=UA, timeout=20).json()
-        ev = d.get("event") if isinstance(d, dict) else None
-        if not isinstance(ev, dict) and isinstance(d, dict) and "khl_id" in d:
-          ev = d
+        d = requests.get(BASE_API + "/event_v2.json", params={"id": r.game_id, "locale": "ru"},
+                         headers=UA, timeout=15).json()
       except Exception:
-        ev = None
-      ev = ev or e
+        continue
+      ev = d.get("event") if isinstance(d, dict) else None
+      if not isinstance(ev, dict) and isinstance(d, dict) and "khl_id" in d:
+        ev = d
+      if not isinstance(ev, dict):
+        continue
+      state = str(ev.get("game_state_key") or ev.get("state") or "").lower()
+      finished = "finished" in state
+      live = ("in_progress" in state) or ("live" in state) or (ev.get("period") and not finished)
+      if not live or finished:
+        continue
       matches.append({
           "home": (ev.get("team_a") or {}).get("name", "?"),
           "away": (ev.get("team_b") or {}).get("name", "?"),
@@ -506,22 +511,20 @@ with tab_stats:
 with tab_live:
   st.caption("Лента идущих матчей; обновление раз в 6 с (общий кэш опроса 5 с).")
 
-  def live_body():
-    if LIVE.exists():
-      data = json.loads(LIVE.read_text(encoding="utf-8"))
-    else:
-      data = poll_live()
-    ms = data.get("matches", [])
-    if not ms:
-      st.info("Сейчас нет идущих матчей.")
-      return
-    for m in ms:
-      st.subheader(f"{m['home']} {m.get('score', '—')} {m['away']} · период {m.get('period', '?')}")
-      for e in reversed(m.get("events", [])[-15:]):
-        st.markdown(f"**{esc(e.get('time_s') or e.get('seconds', ''))}** · {esc(e.get('text', ''))}")
-      st.divider()
 
-  (st.fragment(run_every=6)(live_body) if hasattr(st, "fragment") else live_body)()
+  def live_body():
+      ms = poll_live().get("matches", [])
+      if not ms:
+          st.info("Сейчас нет идущих матчей.")
+          return
+      for m in ms:
+          st.subheader(f"{m['home']} {m.get('score', '—')} {m['away']} · период {m.get('period', '?')}")
+          for e in reversed(m.get("events", [])[-15:]):
+              st.markdown(f"**{esc(e.get('time_s') or e.get('seconds', ''))}** · {esc(e.get('text', ''))}")
+          st.divider()
+
+
+  (st.fragment(run_every=10)(live_body) if hasattr(st, "fragment") else live_body)()
 
 with tab_match:
   if games.empty:
