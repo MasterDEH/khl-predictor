@@ -14,16 +14,14 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
-      - uses: actions/cache@v4
-        with:
-          path: data/raw
-          key: khl-raw-${{ github.run_id }}
-          restore-keys: khl-raw-
+      - name: force re-fetch (statuses and scores must be fresh)
+        run: python scripts/khl_parser.py --seasons 2025 2026 2027 --stages regular --force
       - run: python scripts/refresh.py
       - run: |
           git config user.name "khl-bot"
           git config user.email "bot@users.noreply.github.com"
           git add data/processed data/features models
+          git reset -q data/processed/manual_odds.csv || true
           git commit -m "data refresh" || echo "no changes"
           git pull --rebase origin main
           git push
