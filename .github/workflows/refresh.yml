@@ -14,9 +14,12 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
-      - name: force re-fetch (statuses and scores must be fresh)
-        run: python scripts/khl_parser.py --seasons 2025 2026 2027 --stages regular --force
-      - run: python scripts/refresh.py
+      - name: refresh current season (statuses, scores, Elo source)
+        run: python scripts/khl_parser.py --seasons 2027 --stages regular --force
+      - run: python scripts/fetch_prematch_odds.py --horizon 14
+      - run: python scripts/build_features.py
+      - run: python scripts/train_model.py
+      - run: python scripts/predict_next.py
       - run: |
           git config user.name "khl-bot"
           git config user.email "bot@users.noreply.github.com"
