@@ -106,6 +106,35 @@ div[data-testid="stDataFrame"], div[data-testid="stDataEditor"]{
   transform:translateY(-1px); box-shadow:0 6px 18px rgba(34,211,238,.25); border-color:var(--cyan)}
 h1{background:linear-gradient(90deg,var(--cyan),var(--blue) 45%,var(--magenta));
   -webkit-background-clip:text; background-clip:text; color:transparent; font-weight:900}
+/* табло в стиле официальной графики КХЛ: белая карточка, синие канты, счёт по центру */
+.sb{background:linear-gradient(180deg,#ffffff,#eaf1fa); border:1px solid #c9d8ea; border-radius:12px;
+  padding:10px 12px 8px; margin-bottom:10px; box-shadow:0 12px 28px rgba(0,0,0,.40);
+  animation:rise .4s ease both; position:relative; overflow:hidden}
+.sb::before,.sb::after{content:""; position:absolute; top:34px; bottom:34px; width:6px; background:#0b57d0}
+.sb::before{left:0} .sb::after{right:0}
+.sb .per{text-align:center; color:#0b1e30; font-weight:800; font-size:.82rem; letter-spacing:.08em;
+  text-transform:uppercase; padding-bottom:6px; border-bottom:3px solid #d7e3f0; margin-bottom:8px}
+.sb .row{display:flex; align-items:center; justify-content:space-between; gap:8px}
+.sb .team{flex:1; display:flex; flex-direction:column; align-items:center; gap:4px; min-width:0}
+.sb .logo{width:56px; height:56px; border-radius:10px; background:#fff; border:3px solid #0b57d0;
+  display:flex; align-items:center; justify-content:center; overflow:hidden; position:relative; flex:none}
+.sb .logo img{width:100%; height:100%; object-fit:contain; position:relative; z-index:1; background:#fff}
+.sb .mono{position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+  font-weight:900; color:#0b57d0; font-size:1.05rem; letter-spacing:.02em}
+.sb .tname{font-size:.72rem; color:#33506b; font-weight:700; text-align:center; line-height:1.15}
+.sb .score{font-size:2.1rem; font-weight:900; color:#0b1e30; letter-spacing:.06em; white-space:nowrap}
+.sb .ps{text-align:center; color:#7d94ab; font-size:.75rem; margin-top:6px; border-top:3px solid #d7e3f0;
+  padding-top:5px; letter-spacing:.14em; font-weight:600}
+.gl{border:1px solid var(--line); border-radius:12px; background:rgba(11,30,48,.65);
+  padding:6px 10px; margin-bottom:16px}
+.gl .r{display:flex; align-items:baseline; gap:8px; padding:5px 2px; font-size:.85rem;
+  border-top:1px solid rgba(29,58,82,.5)}
+.gl .r:first-child{border-top:0}
+.gl .gm{color:var(--cyan); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; min-width:34px; font-weight:700}
+.gl .gn{color:var(--text); font-weight:600}
+.gl .gt{color:var(--muted); font-size:.78rem}
+.gl .gs{margin-left:auto; color:var(--text); font-weight:800}
+.gl .empty{color:var(--muted); font-size:.83rem; padding:6px 2px}
 .feedwrap{max-height:540px; overflow:auto; border:1px solid var(--line); border-radius:12px;
   background:rgba(11,30,48,.65)}
 table.feed{width:100%; border-collapse:collapse; font-size:.86rem}
@@ -180,6 +209,139 @@ def score_label(r):
   return f"{int(d['score_h'])}:{int(d['score_a'])}{suffix}"
 
 
+def logo_url(team):
+  if not isinstance(team, dict):
+    return ""
+  for k in ("logo", "logo_url", "image", "icon", "img"):
+    u = team.get(k)
+    if isinstance(u, str) and u:
+      return "https:" + u if u.startswith("//") else u
+  return ""
+
+
+def monogram(name):
+  parts = [w for w in str(name or "?").split() if w]
+  return "".join(w[0] for w in parts[:2]).upper() or "?"
+
+
+def goal_minute(g):
+  ts = g.get("time_s")
+  if isinstance(ts, str) and ":" in ts:
+    mm, ss = ts.split(":")[:2]
+    try:
+      return int(mm) + (1 if int(ss) > 0 else 0)
+    except ValueError:
+      pass
+  sec = g.get("seconds")
+  if isinstance(sec, (int, float)):
+    return int(sec) // 60 + (1 if int(sec) % 60 > 0 else 0)
+  return None
+
+
+def period_label(ev):
+  label = None
+  for e in (ev.get("text_events") or []):
+    t = str(e.get("text") or "").lower()
+    if "окончание игры" in t or "конец игры" in t or "матч заверш" in t:
+      label = "матч завершён"
+    elif "начало" in t and ("овертайм" in t or "доп. время" in t):
+      label = "овертайм"
+    elif "начало" in t and "буллит" in t:
+      label = "буллиты"
+    elif "начало" in t and "период" in t:
+      digits = "".join(ch for ch in t if ch.isdigit())
+      label = f"{digits}-й период" if digits else "период"
+    elif "окончание" in t and "период" in t:
+      label = "перерыв"
+    elif "начало игры" in t and label is None:
+      label = "скоро начало"
+  if label:
+    return label
+  p = ev.get("period")
+  if isinstance(p, (int, float)):
+    p = int(p)
+    if p in (1, 2, 3):
+      return f"{p}-й период"
+    if p == 4:
+      return "овертайм"
+    if p == 5:
+      return "буллиты"
+    if p >= 10:
+      return "перерыв"
+  return "—"
+
+
+def build_goals(ev, home, away):
+  goals, per = [], {}
+  ph = pa = 0
+  for g in sorted(ev.get("goals") or [], key=lambda x: x.get("seconds") or 0):
+    sc = str(g.get("score") or "")
+    h, a = ph, pa
+    if ":" in sc:
+      try:
+        h, a = (int(x) for x in sc.split(":")[:2])
+      except ValueError:
+        h, a = ph, pa
+    team = home if h > ph else (away if a > pa else "?")
+    ph, pa = h, a
+    minute = goal_minute(g)
+    name = (g.get("author") or {}).get("name") or "?"
+    goals.append({"min": minute, "name": name, "team": team, "score": sc})
+    p = g.get("period")
+    if isinstance(p, (int, float)) and 1 <= int(p) <= 3:
+      d = per.setdefault(int(p), [0, 0])
+      if h > ph - (h - ph):
+        pass
+      d[0] += 1 if h > (ph - (h - ph)) else 0
+  # per-period scores считаем отдельно по приросту счёта внутри периода
+  per = {}
+  prev = (0, 0)
+  for g in sorted(ev.get("goals") or [], key=lambda x: x.get("seconds") or 0):
+    sc = str(g.get("score") or "")
+    if ":" not in sc:
+      continue
+    try:
+        h, a = (int(x) for x in sc.split(":")[:2])
+    except ValueError:
+      continue
+    p = g.get("period")
+    if isinstance(p, (int, float)) and 1 <= int(p) <= 3:
+      d = per.setdefault(int(p), [0, 0])
+      d[0] += max(0, h - prev[0])
+      d[1] += max(0, a - prev[1])
+    prev = (h, a)
+  ps = [f"{per[p][0]}:{per[p][1]}" for p in sorted(per)]
+  return goals, ps
+
+
+def scoreboard_html(m):
+  ps = m.get("period_scores") or []
+  ps_html = f'<div class="ps">{" &nbsp; ".join(esc(x) for x in ps)}</div>' if ps else ""
+  def side(name, logo):
+    img = f'<img src="{esc(logo)}" onerror="this.style.display=\'none\'" alt="">' if logo else ""
+    return (f'<div class="team"><div class="logo"><span class="mono">{esc(monogram(name))}</span>{img}</div>'
+            f'<div class="tname">{esc(name)}</div></div>')
+  score = str(m.get("score") or "—").replace(":", " — ")
+  return (f'<div class="sb"><div class="per">{esc(m.get("period_label") or "—")}</div>'
+          f'<div class="row">{side(m["home"], m.get("home_logo"))}'
+          f'<div class="score">{esc(score)}</div>'
+          f'{side(m["away"], m.get("away_logo"))}</div>{ps_html}</div>')
+
+
+def goals_html(m):
+  goals = m.get("goals") or []
+  if not goals:
+    return '<div class="gl"><div class="empty">Голов пока нет.</div></div>'
+  rows = ""
+  for g in goals:
+    minute = f"{g['min']}'" if g.get("min") is not None else "—"
+    rows += (f'<div class="r"><span class="gm">{esc(minute)}</span>'
+             f'<span class="gn">{esc(g["name"])}</span>'
+             f'<span class="gt">{esc(g["team"])}</span>'
+             f'<span class="gs">{esc(g["score"])}</span></div>')
+  return f'<div class="gl">{rows}</div>'
+
+
 def fresh_event(gid):
   key = f"fresh_{gid}"
   hit = st.session_state.get(key)
@@ -228,12 +390,20 @@ def poll_live():
       live = ("in_progress" in state) or ("live" in state) or (ev.get("period") and not finished)
       if not live or finished:
         continue
+      ta, tb = ev.get("team_a") or {}, ev.get("team_b") or {}
+      home, away = ta.get("name", "?"), tb.get("name", "?")
+      goals, ps = build_goals(ev, home, away)
+      if not ps:
+        raw_ps = ev.get("period_scores") or ev.get("scores_by_period") or []
+        ps = [f"{x.get('home', x.get('a', 0))}:{x.get('away', x.get('b', 0))}"
+              if isinstance(x, dict) else str(x) for x in raw_ps]
       matches.append({
-          "home": (ev.get("team_a") or {}).get("name", "?"),
-          "away": (ev.get("team_b") or {}).get("name", "?"),
+          "home": home, "away": away,
+          "home_logo": logo_url(ta), "away_logo": logo_url(tb),
           "score": ev.get("sscore") or ev.get("score") or "—",
-          "period": ev.get("period", "?"),
-          "events": (ev.get("text_events") or [])[-15:],
+          "period_label": period_label(ev),
+          "period_scores": ps,
+          "goals": goals,
       })
     return {"matches": matches}
   except Exception:
@@ -509,20 +679,18 @@ with tab_stats:
             "(край > 4.5 п.п., вероятность ≥ 45%).")
 
 with tab_live:
-  st.caption("Лента идущих матчей; обновление раз в 6 с (общий кэш опроса 5 с).")
-
+  st.caption("Идущие матчи: табло, период и авторы голов. Обновление каждые ~10 с.")
 
   def live_body():
-      ms = poll_live().get("matches", [])
-      if not ms:
-          st.info("Сейчас нет идущих матчей.")
-          return
-      for m in ms:
-          st.subheader(f"{m['home']} {m.get('score', '—')} {m['away']} · период {m.get('period', '?')}")
-          for e in reversed(m.get("events", [])[-15:]):
-              st.markdown(f"**{esc(e.get('time_s') or e.get('seconds', ''))}** · {esc(e.get('text', ''))}")
-          st.divider()
-
+    ms = poll_live().get("matches", [])
+    if not ms:
+      st.info("Сейчас нет идущих матчей.")
+      return
+    cols = st.columns(2)
+    for i, m in enumerate(ms):
+      with cols[i % 2]:
+        st.markdown(scoreboard_html(m), unsafe_allow_html=True)
+        st.markdown(goals_html(m), unsafe_allow_html=True)
 
   (st.fragment(run_every=10)(live_body) if hasattr(st, "fragment") else live_body)()
 
