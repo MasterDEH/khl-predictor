@@ -2,6 +2,7 @@
 # запуск локально: streamlit run app.py ; деплой: Streamlit Community Cloud (см. README.md)
 import html as html_lib
 import json
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -106,7 +107,6 @@ div[data-testid="stDataFrame"], div[data-testid="stDataEditor"]{
   transform:translateY(-1px); box-shadow:0 6px 18px rgba(34,211,238,.25); border-color:var(--cyan)}
 h1{background:linear-gradient(90deg,var(--cyan),var(--blue) 45%,var(--magenta));
   -webkit-background-clip:text; background-clip:text; color:transparent; font-weight:900}
-/* табло в стиле официальной графики КХЛ: белая карточка, синие канты, счёт по центру */
 .sb{background:linear-gradient(180deg,#ffffff,#eaf1fa); border:1px solid #c9d8ea; border-radius:12px;
   padding:10px 12px 8px; margin-bottom:10px; box-shadow:0 12px 28px rgba(0,0,0,.40);
   animation:rise .4s ease both; position:relative; overflow:hidden}
@@ -224,21 +224,44 @@ def monogram(name):
   return "".join(w[0] for w in parts[:2]).upper() or "?"
 
 
-def goal_minute(g):
-  ts = g.get("time_s")
+def parse_clock(ts):
   if isinstance(ts, str) and ":" in ts:
     mm, ss = ts.split(":")[:2]
     try:
-      return int(mm) + (1 if int(ss) > 0 else 0)
+      return int(mm) * 60 + int(ss)
     except ValueError:
-      pass
-  sec = g.get("seconds")
-  if isinstance(sec, (int, float)):
-    return int(sec) // 60 + (1 if int(sec) % 60 > 0 else 0)
+      return None
+  return None
+
+
+def goal_seconds(g):
+  for k in ("time_s", "time", "game_time"):
+    sec = parse_clock(g.get(k))
+    if sec is not None:
+      return sec
+  for k in ("seconds", "sec", "second"):
+    v = g.get(k)
+    if isinstance(v, (int, float)):
+      return int(v)
+  for k in ("minute", "min"):
+    v = g.get(k)
+    if isinstance(v, (int, float)):
+      return int(v) * 60
   return None
 
 
 def period_label(ev):
+  p = ev.get("period")
+  if isinstance(p, (int, float)):
+    p = int(p)
+    if p in (1, 2, 3):
+      return f"{p}-й период"
+    if p == 4:
+      return "овертайм"
+    if p == 5:
+      return "буллиты"
+    if p in (10, 20, 30):
+      return "перерыв"
   label = None
   for e in (ev.get("text_events") or []):
     t = str(e.get("text") or "").lower()
@@ -255,60 +278,43 @@ def period_label(ev):
       label = "перерыв"
     elif "начало игры" in t and label is None:
       label = "скоро начало"
-  if label:
-    return label
-  p = ev.get("period")
-  if isinstance(p, (int, float)):
-    p = int(p)
-    if p in (1, 2, 3):
-      return f"{p}-й период"
-    if p == 4:
-      return "овертайм"
-    if p == 5:
-      return "буллиты"
-    if p >= 10:
-      return "перерыв"
-  return "—"
+  return label or "—"
 
 
 def build_goals(ev, home, away):
-  goals, per = [], {}
-  ph = pa = 0
-  for g in sorted(ev.get("goals") or [], key=lambda x: x.get("seconds") or 0):
-    sc = str(g.get("score") or "")
-    h, a = ph, pa
-    if ":" in sc:
-      try:
-        h, a = (int(x) for x in sc.split(":")[:2])
-      except ValueError:
-        h, a = ph, pa
-    team = home if h > ph else (away if a > pa else "?")
-    ph, pa = h, a
-    minute = goal_minute(g)
-    name = (g.get("author") or {}).get("name") or "?"
-    goals.append({"min": minute, "name": name, "team": team, "score": sc})
-    p = g.get("period")
-    if isinstance(p, (int, float)) and 1 <= int(p) <= 3:
-      d = per.setdefault(int(p), [0, 0])
-      if h > ph - (h - ph):
-        pass
-      d[0] += 1 if h > (ph - (h - ph)) else 0
-  # per-period scores считаем отдельно по приросту счёта внутри периода
-  per = {}
-  prev = (0, 0)
-  for g in sorted(ev.get("goals") or [], key=lambda x: x.get("seconds") or 0):
+  # время гола берём из самого гола, иначе из текстовой ленты по счёту
+  tmap = {}
+  for e in (ev.get("text_events") or []):
+    txt = str(e.get("text") or "")
+    if "гол" in txt.lower():
+      m = re.search(r"(\d+:\d+)", txt)
+      if m:
+        tmap.setdefault(m.group(1), e.get("time_s") or e.get("seconds"))
+  parsed = []
+  for g in (ev.get("goals") or []):
     sc = str(g.get("score") or "")
     if ":" not in sc:
       continue
     try:
-        h, a = (int(x) for x in sc.split(":")[:2])
+      h, a = (int(x) for x in sc.split(":")[:2])
     except ValueError:
       continue
-    p = g.get("period")
-    if isinstance(p, (int, float)) and 1 <= int(p) <= 3:
-      d = per.setdefault(int(p), [0, 0])
-      d[0] += max(0, h - prev[0])
-      d[1] += max(0, a - prev[1])
+    parsed.append((h + a, h, a, g, sc))
+  parsed.sort(key=lambda t: (t[0], t[1]))  # хронология по нарастанию счёта
+  goals, per, prev = [], {}, (0, 0)
+  for total, h, a, g, sc in parsed:
+    team = home if h > prev[0] else (away if a > prev[1] else "?")
+    sec = goal_seconds(g)
+    if sec is None:
+      sec = parse_clock(tmap.get(sc)) or (tmap.get(sc) if isinstance(tmap.get(sc), (int, float)) else None)
+    minute = sec // 60 + (1 if sec % 60 > 0 else 0) if sec is not None else None
+    goals.append({"min": minute, "name": (g.get("author") or {}).get("name") or "?",
+                  "team": team, "score": sc})
+    if sec is not None and sec < 3600:  # только основное время; ОТ/буллиты в разбивку не входят
+      p = sec // 1200 + 1
+      d = per.setdefault(p, [0, 0])
+      d[0] += h - prev[0]
+      d[1] += a - prev[1]
     prev = (h, a)
   ps = [f"{per[p][0]}:{per[p][1]}" for p in sorted(per)]
   return goals, ps
@@ -317,10 +323,12 @@ def build_goals(ev, home, away):
 def scoreboard_html(m):
   ps = m.get("period_scores") or []
   ps_html = f'<div class="ps">{" &nbsp; ".join(esc(x) for x in ps)}</div>' if ps else ""
+
   def side(name, logo):
     img = f'<img src="{esc(logo)}" onerror="this.style.display=\'none\'" alt="">' if logo else ""
     return (f'<div class="team"><div class="logo"><span class="mono">{esc(monogram(name))}</span>{img}</div>'
             f'<div class="tname">{esc(name)}</div></div>')
+
   score = str(m.get("score") or "—").replace(":", " — ")
   return (f'<div class="sb"><div class="per">{esc(m.get("period_label") or "—")}</div>'
           f'<div class="row">{side(m["home"], m.get("home_logo"))}'
@@ -778,9 +786,9 @@ with tab_match:
         if feed.empty:
           st.info("Лента пуста для этого матча.")
         else:
-          goal_clips = [((g.get("quote") or {}), f"Гол {g.get('score', '')} · {(g.get('author') or {}).get('name', '')}")
+          goal_clips = [((g.get("quote") or {}), f"Гол {g.get('score', '')} · {(g.get("author") or {}).get('name', '')}")
                         for g in (src.get("goals") or ev.get("goals") or [])]
-          pen_clips = [((p.get("quote") or {}), f"Удаление · {(p.get('violator') or {}).get('name', '')}")
+          pen_clips = [((p.get("quote") or {}), f"Удаление · {(p.get("violator") or {}).get('name', '')}")
                        for p in (src.get("violations") or ev.get("violations") or [])]
           gi = pi = 0
           clips = []
