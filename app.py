@@ -123,8 +123,8 @@ h1{background:linear-gradient(90deg,var(--cyan),var(--blue) 45%,var(--magenta));
   font-weight:900; color:#0b57d0; font-size:1.05rem; letter-spacing:.02em}
 .sb .tname{font-size:.72rem; color:#33506b; font-weight:700; text-align:center; line-height:1.15}
 .sb .score{font-size:2.1rem; font-weight:900; color:#0b1e30; letter-spacing:.06em; white-space:nowrap}
-.sb .ps{text-align:center; color:#7d94ab; font-size:.75rem; margin-top:6px; border-top:3px solid #d7e3f0;
-  padding-top:5px; letter-spacing:.14em; font-weight:600}
+.sb .ps{text-align:center; color:#7d94ab; font-size:.78rem; margin-top:6px; border-top:3px solid #d7e3f0;
+  padding-top:5px; letter-spacing:.16em; font-weight:700}
 .gl{border:1px solid var(--line); border-radius:12px; background:rgba(11,30,48,.65);
   padding:6px 10px; margin-bottom:16px}
 .gl .r{display:flex; align-items:baseline; gap:8px; padding:5px 2px; font-size:.85rem;
@@ -282,14 +282,20 @@ def period_label(ev):
 
 
 def build_goals(ev, home, away):
-  # время гола берём из самого гола, иначе из текстовой ленты по счёту
+  # Время гола: сначала из самого гола, иначе из текстовой ленты (там у гола есть score и time_s).
   tmap = {}
   for e in (ev.get("text_events") or []):
     txt = str(e.get("text") or "")
-    if "гол" in txt.lower():
+    is_goal = (str(e.get("type") or "").lower() in ("goal", "гол")
+               or txt.lower().startswith("гол") or "забивает" in txt.lower())
+    if not is_goal:
+      continue
+    sc = str(e.get("score") or "")
+    if not sc:
       m = re.search(r"(\d+:\d+)", txt)
-      if m:
-        tmap.setdefault(m.group(1), e.get("time_s") or e.get("seconds"))
+      sc = m.group(1) if m else ""
+    if sc:
+      tmap.setdefault(sc, e.get("time_s") or e.get("seconds"))
   parsed = []
   for g in (ev.get("goals") or []):
     sc = str(g.get("score") or "")
@@ -306,17 +312,20 @@ def build_goals(ev, home, away):
     team = home if h > prev[0] else (away if a > prev[1] else "?")
     sec = goal_seconds(g)
     if sec is None:
-      sec = parse_clock(tmap.get(sc)) or (tmap.get(sc) if isinstance(tmap.get(sc), (int, float)) else None)
+      tv = tmap.get(sc)
+      sec = parse_clock(tv) if isinstance(tv, str) else (int(tv) if isinstance(tv, (int, float)) else None)
     minute = sec // 60 + (1 if sec % 60 > 0 else 0) if sec is not None else None
     goals.append({"min": minute, "name": (g.get("author") or {}).get("name") or "?",
                   "team": team, "score": sc})
-    if sec is not None and sec < 3600:  # только основное время; ОТ/буллиты в разбивку не входят
+    if sec is not None and sec < 3600:  # основное время; ОТ/буллиты в разбивку периодов не входят
       p = sec // 1200 + 1
       d = per.setdefault(p, [0, 0])
       d[0] += h - prev[0]
       d[1] += a - prev[1]
     prev = (h, a)
-  ps = [f"{per[p][0]}:{per[p][1]}" for p in sorted(per)]
+  cur = ev.get("period")
+  cur = int(cur) if isinstance(cur, (int, float)) and 1 <= int(cur) <= 3 else (max(per) if per else 1)
+  ps = [f"{per.get(p, [0, 0])[0]}:{per.get(p, [0, 0])[1]}" for p in range(1, cur + 1)]
   return goals, ps
 
 
@@ -786,9 +795,9 @@ with tab_match:
         if feed.empty:
           st.info("Лента пуста для этого матча.")
         else:
-          goal_clips = [((g.get("quote") or {}), f"Гол {g.get('score', '')} · {(g.get("author") or {}).get('name', '')}")
+          goal_clips = [((g.get("quote") or {}), f"Гол {g.get('score', '')} · {(g.get('author') or {}).get('name', '')}")
                         for g in (src.get("goals") or ev.get("goals") or [])]
-          pen_clips = [((p.get("quote") or {}), f"Удаление · {(p.get("violator") or {}).get('name', '')}")
+          pen_clips = [((p.get("quote") or {}), f"Удаление · {(p.get('violator') or {}).get('name', '')}")
                        for p in (src.get("violations") or ev.get("violations") or [])]
           gi = pi = 0
           clips = []
