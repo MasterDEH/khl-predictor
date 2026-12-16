@@ -1,4 +1,4 @@
-# app.py — витрина KHL Predictor: value-доска, статистика ставок, live, история матчей
+# app.py — витрина KHL Predictor: value-доска, статистика ставок, live, архив матчей
 # запуск локально: streamlit run app.py ; деплой: Streamlit Community Cloud (см. README.md)
 import html as html_lib
 import json
@@ -37,6 +37,7 @@ BET_COLS = ["Дата", "Матч", "Счёт", "Рекомендация", "К�
 STAKE = 10.0
 EDGE_MIN = 4.5
 PROB_MIN = 45.0
+ARCHIVE_EDGE = 0.0  # порог края для метки ✅/❌ в архиве (в статистику не попадает)
 
 st.set_page_config(page_title="KHL Predictor · value-доска", layout="wide", page_icon="🏒")
 
@@ -282,7 +283,6 @@ def period_label(ev):
 
 
 def build_goals(ev, home, away):
-  # Время гола: сначала из самого гола, иначе из текстовой ленты (там у гола есть score и time_s).
   tmap = {}
   for e in (ev.get("text_events") or []):
     txt = str(e.get("text") or "")
@@ -306,7 +306,7 @@ def build_goals(ev, home, away):
     except ValueError:
       continue
     parsed.append((h + a, h, a, g, sc))
-  parsed.sort(key=lambda t: (t[0], t[1]))  # хронология по нарастанию счёта
+  parsed.sort(key=lambda t: (t[0], t[1]))
   goals, per, prev = [], {}, (0, 0)
   for total, h, a, g, sc in parsed:
     team = home if h > prev[0] else (away if a > prev[1] else "?")
@@ -317,7 +317,7 @@ def build_goals(ev, home, away):
     minute = sec // 60 + (1 if sec % 60 > 0 else 0) if sec is not None else None
     goals.append({"min": minute, "name": (g.get("author") or {}).get("name") or "?",
                   "team": team, "score": sc})
-    if sec is not None and sec < 3600:  # основное время; ОТ/буллиты в разбивку периодов не входят
+    if sec is not None and sec < 3600:
       p = sec // 1200 + 1
       d = per.setdefault(p, [0, 0])
       d[0] += h - prev[0]
@@ -425,6 +425,44 @@ def poll_live():
     return {"matches": matches}
   except Exception:
     return {"matches": []}
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def archive_marks():
+  # Метка ✅/❌: рекомендация при крае 0.0 (модель против доматчевой линии) против реального исхода.
+  # В статистику ставок НЕ попадает — там свои фиксированные правила.
+  marks = {}
+  mp = MODELS / "home_win.joblib"
+  feat = read_csv(FEAT, ["date"])
+  gm = read_csv(GAMES)
+  if feat.empty or gm.empty or not mp.exists():
+    return marks
+  art = joblib.load(mp)
+  dn = feat[feat["target_home_win"].notna()].copy()
+  dn["p_h"] = art["model"].predict_proba(dn[art["cols"]].fillna(0))[:, 1]
+  dn = dn.merge(gm[["game_id", "score_h", "score_a"]], on="game_id", how="left")
+  od = read_csv(ODDS)
+  if not od.empty:
+    dn = dn.merge(od[["game_id", "home_win_odds", "draw_odds", "away_win_odds"]],
+                  on="game_id", how="left")
+  for c in ("home_win_odds", "draw_odds", "away_win_odds"):
+    if c not in dn.columns:
+      dn[c] = None
+  man = load_manual()
+  for r in dn.itertuples(index=False):
+    if pd.isna(r.score_h) or pd.isna(r.score_a):
+      continue
+    v = row_value(r.p_h, 1 - r.p_h, None,
+                  (getattr(r, "home_win_odds", None), getattr(r, "draw_odds", None),
+                   getattr(r, "away_win_odds", None)),
+                  man.get(int(r.game_id), {}), K_OT, ARCHIVE_EDGE)
+    rec = v["rec"]
+    if not rec or v["ml_source"] == "none":
+      continue
+    home_won = r.score_h > r.score_a
+    win = (rec == "home" and home_won) or (rec == "away" and not home_won)
+    marks[int(r.game_id)] = "✅" if win else "❌"
+  return marks
 
 
 def embed_video(obj):
@@ -593,7 +631,8 @@ with tab_stats:
   st.markdown(
       f'<div class="note">Фиксированные правила: ставка {STAKE:.0f} ₽, край &gt; {EDGE_MIN:.1f} п.п., '
       f'вероятность стороны ≥ {PROB_MIN:.0f}%. Учитываются только сыгранные матчи с сохранённой '
-      f'доматчевой линией (или введённой вручную). Без демо и без фильтров.</div>',
+      f'доматчевой линией (или введённой вручную). Без демо и без фильтров. '
+      f'Метки ✅/❌ из архива сюда не попадают.</div>',
       unsafe_allow_html=True)
 
   feat = read_csv(FEAT, ["date"])
@@ -719,6 +758,7 @@ with tab_match:
     finished["d"] = finished["start_at_utc"].dt.date
     teams = sorted(set(finished["home_team"]) | set(finished["away_team"]))
     dates = sorted(finished["d"].unique(), reverse=True)
+    marks = archive_marks()
 
     ctl = st.columns([1.8, 1.6, 1.4, 1.4])
     m_team = ctl[0].selectbox("Команда", ["Все команды"] + teams, key="m_team")
@@ -742,9 +782,13 @@ with tab_match:
           "Дата": preview["start_at_utc"].dt.strftime("%d.%m.%Y %H:%M"),
           "Хозяева": preview["home_team"], "Гости": preview["away_team"],
           "Счёт": preview.apply(score_label, axis=1),
+          "": [marks.get(int(g), "") for g in preview["game_id"]],
       })
       msel = st.dataframe(list_df, use_container_width=True, hide_index=True, height=300,
                           on_select="rerun", selection_mode="single-row", key="m_table")
+      st.markdown('<div class="note">Колонка без подписи: ✅ — матч закончился победой по рекомендации '
+                  'при крае 0.0, ❌ — иначе; пусто — доматчевой линии не было. '
+                  'В статистику ставок эти метки не попадают.</div>', unsafe_allow_html=True)
       mrows = getattr(getattr(msel, "selection", None), "rows", []) or []
       if not mrows or mrows[0] >= len(preview):
         st.markdown('<div class="note">Нажмите на строку матча в таблице выше — '
