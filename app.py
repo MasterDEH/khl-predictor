@@ -114,6 +114,7 @@ h1{background:linear-gradient(90deg,var(--cyan),var(--blue) 45%,var(--magenta));
 .sb::before{left:0} .sb::after{right:0}
 .sb .per{text-align:center; color:#0b1e30; font-weight:800; font-size:.82rem; letter-spacing:.08em;
   text-transform:uppercase; padding-bottom:6px; border-bottom:3px solid #d7e3f0; margin-bottom:8px}
+.sb .per .min{color:#0b57d0; font-weight:900}
 .sb .row{display:flex; align-items:center; justify-content:space-between; gap:8px}
 .sb .team{flex:1; display:flex; flex-direction:column; align-items:center; gap:4px; min-width:0}
 .sb .logo{width:56px; height:56px; border-radius:10px; background:#fff; border:3px solid #0b57d0;
@@ -231,11 +232,14 @@ def parse_clock(ts):
 
 
 def clock_sec(obj):
-  for k in ("time_s", "time", "game_time", "clock"):
+  if not isinstance(obj, dict):
+    return None
+  for k in ("time_s", "time", "game_time", "clock", "period_time", "match_time",
+            "timer", "game_clock", "current_time", "time_remaining"):
     s = parse_clock(obj.get(k))
     if s is not None:
       return s
-  for k in ("seconds", "sec", "second"):
+  for k in ("seconds", "sec", "second", "elapsed"):
     v = obj.get(k)
     if isinstance(v, (int, float)):
       return int(v)
@@ -244,6 +248,33 @@ def clock_sec(obj):
     if isinstance(v, (int, float)):
       return int(v) * 60
   return None
+
+
+def current_game_sec(ev):
+  # Текущее игровое время: прямое поле события, вложенный объект, либо последнее событие ленты.
+  sec = clock_sec(ev)
+  if sec is None:
+    for k in ("time", "game_time", "clock", "timer", "state"):
+      v = ev.get(k)
+      if isinstance(v, dict):
+        sec = clock_sec(v)
+        if sec is not None:
+          break
+  if sec is None:
+    best = None
+    for e in (ev.get("text_events") or []):
+      s = parse_clock(e.get("time_s"))
+      if s is None and isinstance(e.get("seconds"), (int, float)):
+        s = int(e["seconds"])
+      if s is not None and (best is None or s > best):
+        best = s
+    sec = best
+  if sec is None:
+    for g in (ev.get("goals") or []):
+      s = clock_sec(g)
+      if s is not None and (sec is None or s > sec):
+        sec = s
+  return sec
 
 
 def period_label(ev):
@@ -277,9 +308,13 @@ def period_label(ev):
         label = "скоро начало"
   label = label or "—"
   if "период" in label or label in ("овертайм", "буллиты"):
-    sec = clock_sec(ev)
+    sec = current_game_sec(ev)
     if sec is not None:
-      label += f", {sec // 60 + 1}'"
+      per = ev.get("period")
+      per = int(per) if isinstance(per, (int, float)) and 1 <= int(per) <= 5 else min(5, sec // 1200 + 1)
+      within = sec - (per - 1) * 1200 if per <= 3 else sec - 3600
+      within = max(0, within)
+      label += f", {within // 60 + 1}'"
   return label
 
 
@@ -340,7 +375,13 @@ def scoreboard_html(m):
             f'<div class="tname">{esc(name)}</div></div>')
 
   score = str(m.get("score") or "—").replace(":", " — ")
-  return (f'<div class="sb"><div class="per">{esc(m.get("period_label") or "—")}</div>'
+  per = str(m.get("period_label") or "—")
+  if "," in per:
+    base, minute = per.split(",", 1)
+    per_html = f'{esc(base)},<span class="min">{esc(minute)}</span>'
+  else:
+    per_html = esc(per)
+  return (f'<div class="sb"><div class="per">{per_html}</div>'
           f'<div class="row">{side(m["home"], m.get("home_logo"))}'
           f'<div class="score">{esc(score)}</div>'
           f'{side(m["away"], m.get("away_logo"))}</div>{ps_html}</div>')
@@ -458,7 +499,6 @@ def poll_live():
 
 @st.cache_data(ttl=120, show_spinner=False)
 def prob_sources():
-  # Вероятности на каждый матч: модель по признакам > снимок next_predictions > журнал прогнозов.
   src = {}
   jr = load_journal()
   for gid, v in jr.items():
