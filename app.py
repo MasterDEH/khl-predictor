@@ -17,7 +17,7 @@ import streamlit.components.v1 as components
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from value_engine import row_value  # noqa: E402
-from store import load_manual, save_manual  # noqa: E402
+from store import load_manual, save_manual, load_marks, save_mark  # noqa: E402
 
 PRED = ROOT / "data" / "features" / "next_predictions.csv"
 FEAT = ROOT / "data" / "features" / "matches.csv"
@@ -37,7 +37,7 @@ BET_COLS = ["Дата", "Матч", "Счёт", "Рекомендация", "К�
 STAKE = 10.0
 EDGE_MIN = 4.5
 PROB_MIN = 45.0
-ARCHIVE_EDGE = 0.0  # порог края для метки ✅/❌ в архиве (в статистику не попадает)
+ARCHIVE_EDGE = 0.0
 
 st.set_page_config(page_title="KHL Predictor · value-доска", layout="wide", page_icon="🏒")
 
@@ -235,51 +235,61 @@ def parse_clock(ts):
   return None
 
 
-def goal_seconds(g):
-  for k in ("time_s", "time", "game_time"):
-    sec = parse_clock(g.get(k))
-    if sec is not None:
-      return sec
+def clock_sec(obj):
+  for k in ("time_s", "time", "game_time", "clock"):
+    s = parse_clock(obj.get(k))
+    if s is not None:
+      return s
   for k in ("seconds", "sec", "second"):
-    v = g.get(k)
+    v = obj.get(k)
     if isinstance(v, (int, float)):
       return int(v)
   for k in ("minute", "min"):
-    v = g.get(k)
+    v = obj.get(k)
     if isinstance(v, (int, float)):
       return int(v) * 60
   return None
 
 
+def goal_seconds(g):
+  return clock_sec(g)
+
+
 def period_label(ev):
+  label = None
   p = ev.get("period")
   if isinstance(p, (int, float)):
     p = int(p)
     if p in (1, 2, 3):
-      return f"{p}-й период"
-    if p == 4:
-      return "овертайм"
-    if p == 5:
-      return "буллиты"
-    if p in (10, 20, 30):
-      return "перерыв"
-  label = None
-  for e in (ev.get("text_events") or []):
-    t = str(e.get("text") or "").lower()
-    if "окончание игры" in t or "конец игры" in t or "матч заверш" in t:
-      label = "матч завершён"
-    elif "начало" in t and ("овертайм" in t or "доп. время" in t):
+      label = f"{p}-й период"
+    elif p == 4:
       label = "овертайм"
-    elif "начало" in t and "буллит" in t:
+    elif p == 5:
       label = "буллиты"
-    elif "начало" in t and "период" in t:
-      digits = "".join(ch for ch in t if ch.isdigit())
-      label = f"{digits}-й период" if digits else "период"
-    elif "окончание" in t and "период" in t:
+    elif p in (10, 20, 30):
       label = "перерыв"
-    elif "начало игры" in t and label is None:
-      label = "скоро начало"
-  return label or "—"
+  if label is None:
+    for e in (ev.get("text_events") or []):
+      t = str(e.get("text") or "").lower()
+      if "окончание игры" in t or "конец игры" in t or "матч заверш" in t:
+        label = "матч завершён"
+      elif "начало" in t and ("овертайм" in t or "доп. время" in t):
+        label = "овертайм"
+      elif "начало" in t and "буллит" in t:
+        label = "буллиты"
+      elif "начало" in t and "период" in t:
+        digits = "".join(ch for ch in t if ch.isdigit())
+        label = f"{digits}-й период" if digits else "период"
+      elif "окончание" in t and "период" in t:
+        label = "перерыв"
+      elif "начало игры" in t and label is None:
+        label = "скоро начало"
+  label = label or "—"
+  if "период" in label or label in ("овертайм", "буллиты"):
+    sec = clock_sec(ev)
+    if sec is not None:
+      label += f", {sec // 60 + 1}'"
+  return label
 
 
 def build_goals(ev, home, away):
@@ -359,25 +369,62 @@ def goals_html(m):
   return f'<div class="gl">{rows}</div>'
 
 
+def fetch_event(gid):
+  try:
+    d = requests.get(BASE_API + "/event_v2.json", params={"id": gid, "locale": "ru"},
+                     headers=UA, timeout=15).json()
+  except Exception:
+    return None
+  ev = d.get("event") if isinstance(d, dict) else None
+  if not isinstance(ev, dict) and isinstance(d, dict) and "khl_id" in d:
+    ev = d
+  return ev if isinstance(ev, dict) else None
+
+
 def fresh_event(gid):
   key = f"fresh_{gid}"
   hit = st.session_state.get(key)
   if hit and time.time() - hit[0] < 300:
     return hit[1]
-  try:
-    r = requests.get(BASE_API + "/event_v2.json", params={"id": gid, "locale": "ru"},
-                     headers=UA, timeout=30)
-    r.raise_for_status()
-    payload = r.json()
-    ev = payload.get("event") if isinstance(payload, dict) else None
-    if not isinstance(ev, dict) and isinstance(payload, dict) and "khl_id" in payload:
-      ev = payload
-    if isinstance(ev, dict):
-      st.session_state[key] = (time.time(), ev)
-      return ev
-  except Exception:
-    pass
-  return None
+  ev = fetch_event(gid)
+  if ev:
+    st.session_state[key] = (time.time(), ev)
+  return ev
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def recent_finish_updates():
+  # Догоняем завершённые матчи прямо из API, не дожидаясь ночного бота:
+  # архив, статистика и доска обновляются в течение минуты после финальной сирены.
+  now = datetime.now(timezone.utc)
+  g = read_csv(GAMES, ["start_at_utc"])
+  if g.empty:
+    return {}
+  g["start_at_utc"] = pd.to_datetime(g["start_at_utc"], utc=True)
+  cand = g[(g["state"] != "finished") & (g["start_at_utc"] <= now) &
+           (g["start_at_utc"] >= now - timedelta(hours=10))]
+  out = {}
+  for r in cand.itertuples(index=False):
+    ev = fetch_event(int(r.game_id))
+    if not ev:
+      continue
+    state = str(ev.get("game_state_key") or ev.get("state") or "").lower()
+    if "finished" not in state:
+      continue
+    sc = str(ev.get("sscore") or ev.get("score") or "")
+    h = a = None
+    if ":" in sc:
+      try:
+        h, a = (int(x) for x in sc.split(":")[:2])
+      except ValueError:
+        h = a = None
+    if h is None:
+      ta, tb = ev.get("team_a") or {}, ev.get("team_b") or {}
+      h, a = ta.get("score"), tb.get("score")
+    per = ev.get("period") or 0
+    out[int(r.game_id)] = {"state": "finished", "score_h": h, "score_a": a,
+                           "went_ot": 1 if per >= 4 else 0, "went_so": 1 if per >= 5 else 0}
+  return out
 
 
 @st.cache_data(ttl=10, show_spinner=False)
@@ -392,15 +439,8 @@ def poll_live():
             (g["start_at_utc"] <= now + timedelta(minutes=30))]
     matches = []
     for r in win.itertuples(index=False):
-      try:
-        d = requests.get(BASE_API + "/event_v2.json", params={"id": r.game_id, "locale": "ru"},
-                         headers=UA, timeout=15).json()
-      except Exception:
-        continue
-      ev = d.get("event") if isinstance(d, dict) else None
-      if not isinstance(ev, dict) and isinstance(d, dict) and "khl_id" in d:
-        ev = d
-      if not isinstance(ev, dict):
+      ev = fetch_event(int(r.game_id))
+      if not ev:
         continue
       state = str(ev.get("game_state_key") or ev.get("state") or "").lower()
       finished = "finished" in state
@@ -427,41 +467,90 @@ def poll_live():
     return {"matches": []}
 
 
+def _bet_from_row(gid, date, match, score, p_h, p_a, odds3, man, thr_edge, prob_min):
+  v = row_value(p_h, p_a, None, odds3, man, K_OT, thr_edge / 100)
+  if v["ml_source"] == "none":
+    return None
+  cands = []
+  for side, e, p in (("home", v["edge_home"], p_h), ("away", v["edge_away"], p_a)):
+    if e is None:
+      continue
+    e_pp = e * 100
+    if e_pp > thr_edge and p * 100 >= prob_min:
+      cands.append((side, e_pp, p))
+  if not cands:
+    return None
+  side, edge, p = max(cands, key=lambda c: c[1])
+  odds_val = v["ml_odds"][side]
+  if not isinstance(odds_val, (int, float)) or odds_val <= 1:
+    return None
+  return v, side, edge, odds_val
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def archive_marks():
-  # Метка ✅/❌: рекомендация при крае 0.0 (модель против доматчевой линии) против реального исхода.
-  # В статистику ставок НЕ попадает — там свои фиксированные правила.
   marks = {}
   mp = MODELS / "home_win.joblib"
   feat = read_csv(FEAT, ["date"])
   gm = read_csv(GAMES)
-  if feat.empty or gm.empty or not mp.exists():
-    return marks
-  art = joblib.load(mp)
-  dn = feat[feat["target_home_win"].notna()].copy()
-  dn["p_h"] = art["model"].predict_proba(dn[art["cols"]].fillna(0))[:, 1]
-  dn = dn.merge(gm[["game_id", "score_h", "score_a"]], on="game_id", how="left")
   od = read_csv(ODDS)
-  if not od.empty:
-    dn = dn.merge(od[["game_id", "home_win_odds", "draw_odds", "away_win_odds"]],
-                  on="game_id", how="left")
-  for c in ("home_win_odds", "draw_odds", "away_win_odds"):
-    if c not in dn.columns:
-      dn[c] = None
   man = load_manual()
-  for r in dn.itertuples(index=False):
-    if pd.isna(r.score_h) or pd.isna(r.score_a):
-      continue
-    v = row_value(r.p_h, 1 - r.p_h, None,
-                  (getattr(r, "home_win_odds", None), getattr(r, "draw_odds", None),
-                   getattr(r, "away_win_odds", None)),
-                  man.get(int(r.game_id), {}), K_OT, ARCHIVE_EDGE)
-    rec = v["rec"]
-    if not rec or v["ml_source"] == "none":
-      continue
-    home_won = r.score_h > r.score_a
-    win = (rec == "home" and home_won) or (rec == "away" and not home_won)
-    marks[int(r.game_id)] = "✅" if win else "❌"
+  if not gm.empty:
+    upd = recent_finish_updates()
+    for gid, u in upd.items():
+      for k, val in u.items():
+        if k in gm.columns:
+          gm.loc[gm["game_id"] == gid, k] = val
+  if not feat.empty and mp.exists() and not gm.empty:
+    art = joblib.load(mp)
+    dn = feat[feat["target_home_win"].notna()].copy()
+    dn["p_h"] = art["model"].predict_proba(dn[art["cols"]].fillna(0))[:, 1]
+    dn = dn.merge(gm[["game_id", "score_h", "score_a"]], on="game_id", how="left")
+    if not od.empty:
+      dn = dn.merge(od[["game_id", "home_win_odds", "draw_odds", "away_win_odds"]],
+                    on="game_id", how="left")
+    for c in ("home_win_odds", "draw_odds", "away_win_odds"):
+      if c not in dn.columns:
+        dn[c] = None
+    for r in dn.itertuples(index=False):
+      if pd.isna(r.score_h) or pd.isna(r.score_a):
+        continue
+      v = row_value(r.p_h, 1 - r.p_h, None,
+                    (getattr(r, "home_win_odds", None), getattr(r, "draw_odds", None),
+                     getattr(r, "away_win_odds", None)),
+                    man.get(int(r.game_id), {}), K_OT, ARCHIVE_EDGE)
+      rec = v["rec"]
+      if not rec or v["ml_source"] == "none":
+        continue
+      home_won = r.score_h > r.score_a
+      win = (rec == "home" and home_won) or (rec == "away" and not home_won)
+      marks[int(r.game_id)] = "✅" if win else "❌"
+  # свежие завершённые матчи, которых ещё нет в matches.csv: берём прогноз из next_predictions
+  pr = read_csv(PRED, ["date"])
+  if not pr.empty and not gm.empty and "prob_home_win" in pr.columns:
+    pdn = pr.merge(gm[["game_id", "state", "score_h", "score_a"]], on="game_id", how="left")
+    pdn = pdn[pdn["state"] == "finished"]
+    if not od.empty:
+      pdn = pdn.merge(od[["game_id", "home_win_odds", "draw_odds", "away_win_odds"]],
+                      on="game_id", how="left")
+    for c in ("home_win_odds", "draw_odds", "away_win_odds"):
+      if c not in pdn.columns:
+        pdn[c] = None
+    for r in pdn.itertuples(index=False):
+      gid = int(r.game_id)
+      if gid in marks or pd.isna(r.score_h) or pd.isna(r.score_a):
+        continue
+      p_h = float(r.prob_home_win)
+      v = row_value(p_h, 1 - p_h, None,
+                    (getattr(r, "home_win_odds", None), getattr(r, "draw_odds", None),
+                     getattr(r, "away_win_odds", None)),
+                    man.get(gid, {}), K_OT, ARCHIVE_EDGE)
+      rec = v["rec"]
+      if not rec or v["ml_source"] == "none":
+        continue
+      home_won = r.score_h > r.score_a
+      win = (rec == "home" and home_won) or (rec == "away" and not home_won)
+      marks[gid] = "✅" if win else "❌"
   return marks
 
 
@@ -510,6 +599,10 @@ if "prob_pp_home_win" not in pred.columns:
 games = read_csv(GAMES, ["start_at_utc"])
 if not games.empty:
   games["start_at_utc"] = pd.to_datetime(games["start_at_utc"], utc=True).dt.tz_convert("Europe/Moscow")
+  for gid, u in recent_finish_updates().items():
+    for k, val in u.items():
+      if k in games.columns:
+        games.loc[games["game_id"] == gid, k] = val
 pbp = read_csv(PBP)
 odds = read_csv(ODDS)
 manual = load_manual()
@@ -548,7 +641,11 @@ with tab_board:
     if col not in board.columns:
       board[col] = None
 
-  view = board[board["state"] != "finished"].sort_values("date").reset_index(drop=True)
+  # стартовавшие матчи уходят с доски сразу по времени, не дожидаясь обновления статусов
+  start_src = board["start_at_utc"] if "start_at_utc" in board.columns else pd.to_datetime(board["date"])
+  starts = pd.to_datetime(start_src, utc=True)
+  view = board[(board["state"] != "finished") & (starts > pd.Timestamp.now(tz="UTC"))]
+  view = view.sort_values("date").reset_index(drop=True)
 
   disp_rows, gids = [], []
   date_src = view["start_at_utc"] if "start_at_utc" in view.columns else pd.to_datetime(view["date"])
@@ -624,8 +721,8 @@ with tab_board:
 
   st.markdown('<div class="note">Край п.п. — перевес нашей вероятности над линией по выгодной стороне. '
               'Ручные коэффициенты общие для всех пользователей (хранятся в репозитории) и имеют '
-              'приоритет над линией с khl.ru; очисти ячейку, чтобы вернуться к загруженной линии.</div>',
-              unsafe_allow_html=True)
+              'приоритет над линией с khl.ru; очисти ячейку, чтобы вернуться к загруженной линии. '
+              'Матч пропадает с доски в момент старта.</div>', unsafe_allow_html=True)
 
 with tab_stats:
   st.markdown(
@@ -654,29 +751,52 @@ with tab_stats:
         done[col] = None
 
     for r in done.itertuples(index=False):
-      v = row_value(r.prob_home_win, r.prob_away_win, None,
-                    (getattr(r, "home_win_odds", None), getattr(r, "draw_odds", None),
-                     getattr(r, "away_win_odds", None)),
-                    manual.get(int(r.game_id), {}), K_OT, EDGE_MIN / 100)
-      if v["ml_source"] == "none":
+      got = _bet_from_row(int(r.game_id), r.start_at_utc,
+                          f"{r.home_team_name} — {r.away_team_name}", score_label(r),
+                          r.prob_home_win, r.prob_away_win,
+                          (getattr(r, "home_win_odds", None), getattr(r, "draw_odds", None),
+                           getattr(r, "away_win_odds", None)),
+                          manual.get(int(r.game_id), {}), EDGE_MIN, PROB_MIN)
+      if not got:
         continue
-      cands = []
-      for side, e, p in (("home", v["edge_home"], r.prob_home_win),
-                         ("away", v["edge_away"], r.prob_away_win)):
-        if e is None:
-          continue
-        e_pp = e * 100
-        if e_pp > EDGE_MIN and p * 100 >= PROB_MIN:
-          cands.append((side, e_pp, p))
-      if not cands:
-        continue
-      side, edge, p = max(cands, key=lambda c: c[1])
-      odds_val = v["ml_odds"][side]
-      if not isinstance(odds_val, (int, float)) or odds_val <= 1:
-        continue
+      v, side, edge, odds_val = got
       win = (r.target_home_win == 1) if side == "home" else (r.target_home_win == 0)
       profit = STAKE * (odds_val - 1) if win else -STAKE
       bets.append({"date": r.start_at_utc, "gid": int(r.game_id),
+                   "match": f"{r.home_team_name} — {r.away_team_name}",
+                   "score": score_label(r), "side": side, "odds": odds_val, "edge": edge,
+                   "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
+                   "win": bool(win), "profit": profit})
+
+  # свежие завершённые матчи, ещё не попавшие в matches.csv: прогноз берём из next_predictions
+  if not games.empty and "prob_home_win" in pred.columns:
+    have = {b["gid"] for b in bets}
+    pdn = pred.merge(games[["game_id", "state", "score_h", "score_a", "went_ot", "went_so", "start_at_utc"]],
+                     on="game_id", how="left")
+    pdn = pdn[pdn["state"] == "finished"]
+    if not odds.empty:
+      pdn = pdn.merge(odds[["game_id", "home_win_odds", "draw_odds", "away_win_odds"]],
+                      on="game_id", how="left")
+    for col in ("home_win_odds", "draw_odds", "away_win_odds"):
+      if col not in pdn.columns:
+        pdn[col] = None
+    for r in pdn.itertuples(index=False):
+      gid = int(r.game_id)
+      if gid in have or pd.isna(r.score_h) or pd.isna(r.score_a):
+        continue
+      p_h = float(r.prob_home_win)
+      got = _bet_from_row(gid, r.start_at_utc, f"{r.home_team_name} — {r.away_team_name}",
+                          score_label(r), p_h, 1 - p_h,
+                          (getattr(r, "home_win_odds", None), getattr(r, "draw_odds", None),
+                           getattr(r, "away_win_odds", None)),
+                          manual.get(gid, {}), EDGE_MIN, PROB_MIN)
+      if not got:
+        continue
+      v, side, edge, odds_val = got
+      home_won = r.score_h > r.score_a
+      win = (side == "home" and home_won) or (side == "away" and not home_won)
+      profit = STAKE * (odds_val - 1) if win else -STAKE
+      bets.append({"date": r.start_at_utc, "gid": gid,
                    "match": f"{r.home_team_name} — {r.away_team_name}",
                    "score": score_label(r), "side": side, "odds": odds_val, "edge": edge,
                    "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
@@ -730,12 +850,12 @@ with tab_stats:
     st.download_button("⬇ Экспорт ставок CSV", bdf.to_csv(index=False).encode("utf-8-sig"),
                        "khl_bets.csv", "text/csv")
   else:
-    st.info("Пока нет рассчитанных ставок. Первые результаты появятся после финиша матчей 15.12 — "
-            "по матчам, где мы заранее сохранили доматчевую линию и рекомендация прошла правила "
+    st.info("Пока нет рассчитанных ставок. Результаты появятся после финиша матчей, по которым "
+            "заранее сохранена доматчевая линия и рекомендация прошла правила "
             "(край > 4.5 п.п., вероятность ≥ 45%).")
 
 with tab_live:
-  st.caption("Идущие матчи: табло, период и авторы голов. Обновление каждые ~10 с.")
+  st.caption("Идущие матчи: табло, период с текущей минутой и авторы голов. Обновление каждые ~10 с.")
 
   def live_body():
     ms = poll_live().get("matches", [])
@@ -758,7 +878,7 @@ with tab_match:
     finished["d"] = finished["start_at_utc"].dt.date
     teams = sorted(set(finished["home_team"]) | set(finished["away_team"]))
     dates = sorted(finished["d"].unique(), reverse=True)
-    marks = archive_marks()
+    marks = {**archive_marks(), **{g: v for g, v in load_marks().items() if v}}
 
     ctl = st.columns([1.8, 1.6, 1.4, 1.4])
     m_team = ctl[0].selectbox("Команда", ["Все команды"] + teams, key="m_team")
@@ -787,8 +907,21 @@ with tab_match:
       msel = st.dataframe(list_df, use_container_width=True, hide_index=True, height=300,
                           on_select="rerun", selection_mode="single-row", key="m_table")
       st.markdown('<div class="note">Колонка без подписи: ✅ — матч закончился победой по рекомендации '
-                  'при крае 0.0, ❌ — иначе; пусто — доматчевой линии не было. '
-                  'В статистику ставок эти метки не попадают.</div>', unsafe_allow_html=True)
+                  'при крае 0.0, ❌ — иначе; пусто — доматчевой линии не было (можно проставить вручную '
+                  'ниже). В статистику ставок эти метки не попадают.</div>', unsafe_allow_html=True)
+
+      with st.expander("✍️ Проставить метку вручную"):
+        labels = [f"{preview.iloc[i]['start_at_utc']:%d.%m %H:%M} · "
+                  f"{preview.iloc[i]['home_team']} — {preview.iloc[i]['away_team']}"
+                  for i in range(len(preview))]
+        pick = st.selectbox("Матч", labels, index=None, placeholder="Выберите матч…", key="mark_pick")
+        choice = st.radio("Метка", ["Авто", "✅", "❌"], horizontal=True, key="mark_choice")
+        if st.button("Сохранить метку", key="mark_save") and pick:
+          gid = int(preview.iloc[labels.index(pick)]["game_id"])
+          save_mark(gid, None if choice == "Авто" else choice)
+          st.toast("Метка сохранена")
+          st.rerun()
+
       mrows = getattr(getattr(msel, "selection", None), "rows", []) or []
       if not mrows or mrows[0] >= len(preview):
         st.markdown('<div class="note">Нажмите на строку матча в таблице выше — '

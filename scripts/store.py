@@ -1,5 +1,5 @@
-# scripts/store.py — хранилище ручных коэффициентов: GitHub (общее для всех) или локальный CSV.
-# Показывает реальную ошибку GitHub, повторяет при конфликте, не роняет приложение.
+# scripts/store.py — общее хранилище ручных коэффициентов и ручных меток архива.
+# На Cloud общее хранилище = файлы в GitHub-репозитории; локально без secrets — CSV на диске.
 import base64
 import io
 from pathlib import Path
@@ -10,6 +10,7 @@ import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
 MANUAL = ROOT / "data" / "processed" / "manual_odds.csv"
+MARKS = ROOT / "data" / "processed" / "manual_marks.csv"
 FIELDS = ("ml_home", "ml_away", "pp_home", "pp_away")
 API = "https://api.github.com"
 
@@ -36,6 +37,13 @@ def _serialize(rows):
   return pd.DataFrame(recs, columns=["game_id", *FIELDS]).to_csv(index=False)
 
 
+def _parse_marks(text):
+  if not text or not text.strip():
+    return {}
+  df = pd.read_csv(io.StringIO(text))
+  return {int(r["game_id"]): str(r["mark"]) for _, r in df.iterrows() if str(r.get("mark") or "")}
+
+
 def _gh_get(token, repo, branch, path):
   r = requests.get(f"{API}/repos/{repo}/contents/{path}", params={"ref": branch},
                    headers={"Authorization": f"Bearer {token}",
@@ -50,6 +58,29 @@ def _gh_get(token, repo, branch, path):
 @st.cache_data(ttl=60, show_spinner=False)
 def _gh_read(token, repo, branch, path):
   return _gh_get(token, repo, branch, path)
+
+
+def _gh_put(token, repo, branch, path, content, message):
+  for attempt in range(2):
+    try:
+      _, sha = _gh_get(token, repo, branch, path) if attempt else _gh_read(token, repo, branch, path)
+    except Exception as e:
+      return False, f"чтение файла: {e}"
+    body = {"message": message, "content": base64.b64encode(content.encode()).decode(), "branch": branch}
+    if sha:
+      body["sha"] = sha
+    r = requests.put(f"{API}/repos/{repo}/contents/{path}",
+                     headers={"Authorization": f"Bearer {token}",
+                              "Accept": "application/vnd.github+json"},
+                     json=body, timeout=30)
+    if r.status_code in (200, 201):
+      _gh_read.clear()
+      return True, ""
+    if r.status_code == 409 and attempt == 0:
+      _gh_read.clear()
+      continue
+    return False, f"HTTP {r.status_code}: {r.text[:200]}"
+  return False, "конфликт версий файла"
 
 
 def load_manual():
@@ -68,46 +99,14 @@ def load_manual():
   return rows
 
 
-def _gh_write(rows, gid, gh):
-  token = gh.get("token", "")
-  repo = gh.get("repo", "")
-  branch = gh.get("branch", "main")
-  path = gh.get("path", "data/processed/manual_odds.csv")
-  if not token or token.startswith("ghp_xxx") or not repo or "USERNAME" in repo:
-    return False, "secrets не настроены: проверь token и repo в Settings → Secrets"
-  for attempt in range(2):
-    try:
-      if attempt:
-        _, sha = _gh_get(token, repo, branch, path)
-      else:
-        _, sha = _gh_read(token, repo, branch, path)
-    except Exception as e:
-      return False, f"чтение файла: {e}"
-    body = {"message": f"manual odds: game {gid}",
-            "content": base64.b64encode(_serialize(rows).encode()).decode(),
-            "branch": branch}
-    if sha:
-      body["sha"] = sha
-    r = requests.put(f"{API}/repos/{repo}/contents/{path}",
-                     headers={"Authorization": f"Bearer {token}",
-                              "Accept": "application/vnd.github+json"},
-                     json=body, timeout=30)
-    if r.status_code in (200, 201):
-      _gh_read.clear()
-      return True, ""
-    if r.status_code == 409 and attempt == 0:
-      _gh_read.clear()
-      continue
-    return False, f"HTTP {r.status_code}: {r.text[:300]}"
-  return False, "конфликт версий файла"
-
-
 def save_manual(gid, fields):
   rows = load_manual()
   rows[gid] = {**rows.get(gid, {}), **fields}
   gh = _gh()
   if gh:
-    ok, msg = _gh_write(rows, gid, gh)
+    ok, msg = _gh_put(gh["token"], gh["repo"], gh.get("branch", "main"),
+                      gh.get("path", "data/processed/manual_odds.csv"),
+                      _serialize(rows), f"manual odds: game {gid}")
     if ok:
       st.session_state.get("manual_overlay", {}).pop(gid, None)
       return True
@@ -116,4 +115,44 @@ def save_manual(gid, fields):
     return False
   MANUAL.parent.mkdir(parents=True, exist_ok=True)
   MANUAL.write_text(_serialize(rows), encoding="utf-8-sig")
+  return True
+
+
+def load_marks():
+  gh = _gh()
+  rows = {}
+  if gh:
+    try:
+      text, _ = _gh_read(gh["token"], gh["repo"], gh.get("branch", "main"),
+                         gh.get("marks_path", "data/processed/manual_marks.csv"))
+      rows = _parse_marks(text)
+    except Exception:
+      pass
+  elif MARKS.exists():
+    rows = _parse_marks(MARKS.read_text(encoding="utf-8-sig"))
+  rows.update({g: v for g, v in st.session_state.get("marks_overlay", {}).items() if v})
+  return rows
+
+
+def save_mark(gid, val):
+  rows = load_marks()
+  if val:
+    rows[gid] = val
+  else:
+    rows.pop(gid, None)
+  content = pd.DataFrame([{"game_id": g, "mark": m} for g, m in rows.items()],
+                         columns=["game_id", "mark"]).to_csv(index=False)
+  gh = _gh()
+  if gh:
+    ok, msg = _gh_put(gh["token"], gh["repo"], gh.get("branch", "main"),
+                      gh.get("marks_path", "data/processed/manual_marks.csv"),
+                      content, f"manual mark: game {gid}")
+    if ok:
+      st.session_state.get("marks_overlay", {}).pop(gid, None)
+      return True
+    st.session_state.setdefault("marks_overlay", {})[gid] = val or ""
+    st.error(f"GitHub не принял метку: {msg}. Применено только для текущей сессии.")
+    return False
+  MARKS.parent.mkdir(parents=True, exist_ok=True)
+  MARKS.write_text(content, encoding="utf-8-sig")
   return True
