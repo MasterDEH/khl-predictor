@@ -292,23 +292,23 @@ def period_len(per):
   return 1200 if (per or 1) <= 3 else 300
 
 
-def game_clock(ev, kr, gid):
-  per = (kr or {}).get("period") or ev_period(ev) or 1
+def game_clock(ev, lb, gid):
+  # Период — только из official API (авторитетно) или табло liveball.
+  # Минута — целая, в границах периода; абсолютное время API интерполируется от момента опроса.
+  per = ev_period(ev) or (lb or {}).get("period") or 1
   plen = period_len(per)
   base = (per - 1) * 1200 if per <= 3 else 3600
-  if kr and kr.get("clock_sec") is not None:
-    within = min(plen, max(0, kr["clock_sec"]))
-  else:
-    anchor = CLOCK_ANCHOR.get(gid)
-    sec = anchor[0] + (time.time() - anchor[1]) if anchor else (current_game_sec(ev) or 0)
-    within = min(plen, max(0, sec - base))
-  return base + within, within // 60 + 1
+  anchor = CLOCK_ANCHOR.get(gid)
+  sec = anchor[0] + (time.time() - anchor[1]) if anchor else (current_game_sec(ev) or 0)
+  within = int(min(plen - 1, max(0, sec - base)))
+  minute = int(min(plen // 60, within // 60 + 1))
+  return base + within, minute
 
 
 def period_label(ev, lb=None, kr=None, gid=None):
   lb = lb or {}
   kr = kr or {}
-  per = kr.get("period") or lb.get("period") or ev_period(ev)
+  per = ev_period(ev) or lb.get("period")
   label = None
   if per in (1, 2, 3):
     label = f"{per}-й период"
@@ -340,7 +340,7 @@ def period_label(ev, lb=None, kr=None, gid=None):
     label = "буллиты"
   label = label or "—"
   if "период" in label or label in ("овертайм", "буллиты"):
-    _, minute = game_clock(ev, kr, gid)
+    _, minute = game_clock(ev, lb, gid)
     label += f", {minute}'"
   return label
 
@@ -393,8 +393,6 @@ def build_goals(ev, home, away):
 
 
 def zone_sequence(poss_h):
-  # Детерминированная чередующаяся последовательность зон, пропорциональная владению:
-  # обе команды гарантированно атакуют, частота атак соответствует проценту владения.
   slots = 12
   nh = round(slots * poss_h / 100)
   na = round(slots * (100 - poss_h) / 100)
@@ -413,8 +411,8 @@ def zone_sequence(poss_h):
 def tracker_payload(ev, home, away, ta, tb, lb, kr, gid):
   lb = lb or {}
   kr = kr or {}
-  per = kr.get("period") or lb.get("period") or ev_period(ev) or 1
-  clock, minute = game_clock(ev, kr, gid)
+  per = ev_period(ev) or lb.get("period") or 1
+  clock, minute = game_clock(ev, lb, gid)
   label = period_label(ev, lb, kr, gid)
   sc = str(ev.get("sscore") or ev.get("score") or "0:0")
   sh, sa = 0, 0
@@ -595,7 +593,6 @@ function renderPens(){{
 }}
 function target(now){{
   const clock = D.clock_sec + (now - startWall)/1000;
-  // свежий бросок/гол «прижимает» шайбу к зоне атакующей команды на ~25 с
   let zone = null;
   for (let i = D.events.length - 1; i >= 0; i--){{
     const e = D.events[i];
