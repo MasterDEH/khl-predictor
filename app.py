@@ -293,8 +293,6 @@ def period_len(per):
 
 
 def game_clock(ev, kr, gid):
-  # Часы периода: приоритет — официальное табло khl.ru (прямой отсчёт),
-  # иначе абсолютное время API с интерполяцией от момента опроса.
   per = (kr or {}).get("period") or ev_period(ev) or 1
   plen = period_len(per)
   base = (per - 1) * 1200 if per <= 3 else 3600
@@ -394,6 +392,24 @@ def build_goals(ev, home, away):
   return goals, ps
 
 
+def zone_sequence(poss_h):
+  # Детерминированная чередующаяся последовательность зон, пропорциональная владению:
+  # обе команды гарантированно атакуют, частота атак соответствует проценту владения.
+  slots = 12
+  nh = round(slots * poss_h / 100)
+  na = round(slots * (100 - poss_h) / 100)
+  nn = max(0, slots - nh - na)
+  counts = {"home": nh, "away": na, "neutral": nn}
+  order = sorted(counts, key=lambda k: -counts[k])
+  seq = []
+  while sum(counts.values()):
+    for k in order:
+      if counts[k]:
+        seq.append(k)
+        counts[k] -= 1
+  return seq or ["home", "neutral", "away", "neutral"]
+
+
 def tracker_payload(ev, home, away, ta, tb, lb, kr, gid):
   lb = lb or {}
   kr = kr or {}
@@ -467,17 +483,14 @@ def tracker_payload(ev, home, away, ta, tb, lb, kr, gid):
     tot = weight["home"] + weight["away"]
     poss_h = round(100 * weight["home"] / tot) if tot else (58 if pp_home else (42 if pp_away else 50))
   poss_h = min(90, max(10, poss_h))
-  if "перерыв" in label:
-    status = f"До начала {min(3, per + 1)}-го периода"
-  else:
-    status = label
   return {
       "home": home, "away": away,
       "home_color": team_color(home), "away_color": team_color(away),
       "score_h": sh, "score_a": sa,
       "pp_home": pp_home, "pp_away": pp_away,
-      "clock_sec": clock, "clock_label": label, "status_center": status,
+      "clock_sec": clock, "clock_label": label,
       "penalties": pens, "events": events,
+      "zone_seq": zone_sequence(poss_h),
       "poss_h": poss_h, "poss_a": 100 - poss_h,
       "attack_h_s": kr.get("attack_h_s") or "", "attack_a_s": kr.get("attack_a_s") or "",
   }
@@ -507,8 +520,6 @@ body{{background:linear-gradient(180deg,#081827,#06121f);color:#e2e8f0;
 .rinkwrap{{position:relative;border:1px solid #1d3a52;border-radius:14px;overflow:hidden;
   background:radial-gradient(600px 300px at 50% 40%,rgba(34,211,238,.10),transparent 70%),#0b1e30}}
 svg{{display:block;width:100%;height:auto}}
-.status{{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;
-  font-weight:800;font-size:16px;text-shadow:0 2px 14px #000;pointer-events:none;letter-spacing:.04em}}
 .pens{{position:absolute;top:8px;right:8px;display:flex;flex-direction:column;gap:6px;align-items:flex-end}}
 .pen{{background:linear-gradient(160deg,#ef4444,#b91c1c);color:#fff;border-radius:8px;padding:4px 9px;
   font:700 12px ui-monospace,Menlo,monospace;box-shadow:0 6px 16px rgba(239,68,68,.4);
@@ -557,7 +568,6 @@ svg{{display:block;width:100%;height:auto}}
     <circle id="puck" r="6" fill="#0b1e30" stroke="#e2e8f0" stroke-width="2"/>
     <circle id="puckglow" r="11" fill="none" stroke="rgba(34,211,238,.35)" stroke-width="1.5"/>
   </svg>
-  <div class="status">{esc(p['status_center'])}</div>
   <div class="pens" id="pens"></div>
   <div class="zones">
     <span class="zone" id="z-home">Атака {esc(p['home'])}</span>
@@ -585,16 +595,21 @@ function renderPens(){{
 }}
 function target(now){{
   const clock = D.clock_sec + (now - startWall)/1000;
-  if (D.events.length){{
-    let zone = 'neutral';
-    for (const e of D.events){{ if (e.t <= clock) zone = e.zone; else break; }}
-    return {{zone, clock}};
+  // свежий бросок/гол «прижимает» шайбу к зоне атакующей команды на ~25 с
+  let zone = null;
+  for (let i = D.events.length - 1; i >= 0; i--){{
+    const e = D.events[i];
+    if (e.t > clock) continue;
+    if ((e.kind === 'goal' || e.kind === 'shot') && e.side !== 'neutral' && clock - e.t < 25){{ zone = e.side; }}
+    break;
   }}
-  const order = ['home','neutral','away','neutral'];
-  let idx = Math.floor(clock/35) % 4;
-  if (D.pp_home && idx===2) idx=0;
-  if (D.pp_away && idx===0) idx=2;
-  return {{zone: order[idx], clock}};
+  if (!zone){{
+    const seq = D.zone_seq || ['home','neutral','away','neutral'];
+    zone = seq[Math.floor(clock / 30) % seq.length];
+    if (D.pp_home && zone === 'away') zone = 'home';
+    if (D.pp_away && zone === 'home') zone = 'away';
+  }}
+  return {{zone, clock}};
 }}
 function frame(now){{
   const dt = Math.min(0.1,(now-last)/1000); last = now;
@@ -1049,7 +1064,7 @@ with tab_live:
     cols = st.columns(2)
     for i, m in enumerate(ms):
       with cols[i % 2]:
-        components.html(tracker_html(m["tracker"]), height=490)
+        components.html(tracker_html(m["tracker"]), height=470)
         st.markdown(goals_html(m), unsafe_allow_html=True)
 
   (st.fragment(run_every=10)(live_body) if hasattr(st, "fragment") else live_body)()
