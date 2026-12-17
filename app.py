@@ -652,11 +652,12 @@ def goals_html(m):
   return f'<div class="gl">{rows}</div>'
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def webcaster_event_index(season):
-  """Индекс KHL match_id -> Webcaster event.id для event_v2 endpoint."""
-  index = {}
-  for page in range(1, 13):
+@st.cache_data(ttl=20, show_spinner=False)
+def webcaster_event_rows(season):
+  """Возвращает события сезона из расписания Webcaster, сохраняя оба ID."""
+  result = []
+  seen = set()
+  for page in range(1, 41):
     try:
       response = requests.get(
           BASE_API + "/events_v2.json",
@@ -681,15 +682,81 @@ def webcaster_event_index(season):
       if not isinstance(event, dict):
         continue
       event_id = event.get("id")
-      khl_id = event.get("khl_id") or event.get("match_id")
       try:
-        if event_id is not None and khl_id is not None:
-          index[int(khl_id)] = int(event_id)
+        key = int(event_id)
       except (TypeError, ValueError):
         continue
-    if len(rows) < 16:
-      break
+      if key not in seen:
+        seen.add(key)
+        result.append(event)
+    # У Webcaster обычно 16 событий на странице. Пустая следующая страница
+    # также корректно завершит цикл, поэтому не обрезаем короткие страницы.
+  return result
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def webcaster_event_index(season):
+  """Индекс KHL match_id -> Webcaster event.id для event_v2 endpoint."""
+  index = {}
+  for event in webcaster_event_rows(season):
+    try:
+      event_id = event.get("id")
+      khl_id = event.get("khl_id") or event.get("match_id")
+      if event_id is not None and khl_id is not None:
+        index[int(khl_id)] = int(event_id)
+    except (TypeError, ValueError):
+      continue
   return index
+
+
+def fetch_webcaster_event(event_id):
+  """Получает подробности матча по Webcaster event.id."""
+  try:
+    response = requests.get(BASE_API + "/event_v2.json",
+                            params={"id": int(event_id), "locale": "ru"},
+                            headers=UA, timeout=15)
+    response.raise_for_status()
+    payload = response.json()
+  except Exception:
+    return None
+  event = payload.get("event") if isinstance(payload, dict) else None
+  if not isinstance(event, dict) and isinstance(payload, dict) and "khl_id" in payload:
+    event = payload
+  return event if isinstance(event, dict) else None
+
+
+def event_is_live(ev):
+  """Определяет активный матч по статусу или номеру текущего периода."""
+  if not isinstance(ev, dict):
+    return False
+  state = " ".join(str(ev.get(k) or "") for k in
+                   ("game_state_key", "state", "status", "game_status")).lower()
+  if any(token in state for token in ("finished", " заверш", "окончен", "ended", "final")):
+    return False
+  if any(token in state for token in ("not_yet_started", "scheduled", "предстоящ", "не начался")):
+    return False
+  if any(token in state for token in
+         ("in_progress", "inprogress", "live", "playing", "ongoing", "active", "идет", "идёт", "в игре")):
+    return True
+  period = ev.get("period")
+  try:
+    return int(period) in (1, 2, 3, 4, 5)
+  except (TypeError, ValueError):
+    return False
+
+
+def _event_start_seconds(ev):
+  for key in ("start_at", "event_start_at", "start_at_day"):
+    value = ev.get(key)
+    try:
+      value = float(value)
+      if value > 10**12:
+        value /= 1000.0
+      if value > 0:
+        return value
+    except (TypeError, ValueError):
+      pass
+  return None
 
 
 def fetch_event(gid):
@@ -699,22 +766,8 @@ def fetch_event(gid):
   except (TypeError, ValueError):
     return None
 
-  def request_event(event_id):
-    try:
-      response = requests.get(BASE_API + "/event_v2.json",
-                              params={"id": event_id, "locale": "ru"},
-                              headers=UA, timeout=15)
-      response.raise_for_status()
-      payload = response.json()
-    except Exception:
-      return None
-    event = payload.get("event") if isinstance(payload, dict) else None
-    if not isinstance(event, dict) and isinstance(payload, dict) and "khl_id" in payload:
-      event = payload
-    return event if isinstance(event, dict) else None
-
-  # Сначала проверяем прямой ID (поддержка уже сохранённых Webcaster ID).
-  event = request_event(gid)
+  # Совместимость с данными, где game_id уже содержит Webcaster event.id.
+  event = fetch_webcaster_event(gid)
   if event:
     try:
       if int(event.get("id", -1)) == gid or int(event.get("khl_id", -1)) == gid:
@@ -722,12 +775,9 @@ def fetch_event(gid):
     except (TypeError, ValueError):
       pass
 
-  # В таблицах проекта game_id — KHL ID; сопоставляем его с event.id из списка.
   season = datetime.now().year if datetime.now().month >= 7 else datetime.now().year - 1
   event_id = webcaster_event_index(season).get(gid)
-  if event_id is None:
-    return None
-  return request_event(event_id)
+  return fetch_webcaster_event(event_id) if event_id is not None else None
 
 
 def fresh_event(gid):
@@ -776,31 +826,66 @@ def recent_finish_updates():
 
 @st.cache_data(ttl=10, show_spinner=False)
 def poll_live():
-  now = datetime.now(timezone.utc)
+  """Ищет live-матчи сначала в актуальном API-расписании, затем в локальном CSV."""
   try:
-    g = read_csv(GAMES, ["start_at_utc"])
-    if g.empty:
-      return {"matches": []}
-    g["start_at_utc"] = pd.to_datetime(g["start_at_utc"], utc=True)
-    win = g[(g["start_at_utc"] >= now - timedelta(hours=4)) &
-            (g["start_at_utc"] <= now + timedelta(minutes=30))]
+    now = datetime.now(timezone.utc)
+    season = now.year if now.month >= 7 else now.year - 1
+    api_rows = webcaster_event_rows(season)
+    candidates = {}
+
+    # Не полагаемся на локальное расписание: оно может быть устаревшим.
+    # Из API берём явно live-события, а также матчи в широком временном окне,
+    # у которых подробный event_v2 может содержать более точный статус.
+    now_ts = now.timestamp()
+    for row in api_rows:
+      if not isinstance(row, dict):
+        continue
+      event_id = row.get("id")
+      try:
+        event_id = int(event_id)
+      except (TypeError, ValueError):
+        continue
+      start_ts = _event_start_seconds(row)
+      in_window = start_ts is not None and now_ts - 8 * 3600 <= start_ts <= now_ts + 2 * 3600
+      if event_is_live(row) or in_window:
+        candidates[event_id] = row
+
+    # Резерв: локальный CSV. Время допускаем с запасом, чтобы не терять
+    # матчи из-за разницы часовых поясов/форматов даты в исходном расписании.
+    if not candidates:
+      g = read_csv(GAMES, ["start_at_utc"])
+      if not g.empty:
+        g["start_at_utc"] = pd.to_datetime(g["start_at_utc"], utc=True, errors="coerce")
+        win = g[(g["start_at_utc"] >= now - timedelta(hours=8)) &
+                (g["start_at_utc"] <= now + timedelta(hours=2))]
+        for r in win.itertuples(index=False):
+          ev = fetch_event(int(r.game_id))
+          if ev:
+            try:
+              eid = int(ev.get("id"))
+            except (TypeError, ValueError):
+              eid = int(r.game_id)
+            candidates[eid] = ev
+
     lb_rows = liveball_rows()
     matches = []
-    for r in win.itertuples(index=False):
-      gid = int(r.game_id)
-      ev = fetch_event(gid)
+    seen_games = set()
+    for event_id, row in candidates.items():
+      # Если список уже вернул подробный event, используем его; иначе запрашиваем
+      # event_v2 по Webcaster ID (не по KHL match_id).
+      ev = row if row.get("team_a") and row.get("team_b") else fetch_webcaster_event(event_id)
       if not ev:
+        ev = row
+      if not event_is_live(ev):
         continue
-      state = str(ev.get("game_state_key") or ev.get("state") or "").lower()
-      finished = "finished" in state
-      live = ("in_progress" in state) or ("live" in state) or (ev.get("period") and not finished)
-      if not live or finished:
+      try:
+        gid = int(ev.get("khl_id") or ev.get("match_id") or row.get("khl_id") or event_id)
+      except (TypeError, ValueError):
+        gid = event_id
+      if gid in seen_games:
         continue
-      sec_abs = current_game_sec(ev)
-      if sec_abs is not None and ev_period(ev) in (1, 2, 3, 4, 5):
-        CLOCK_ANCHOR[gid] = (sec_abs, time.time())
-      else:
-        CLOCK_ANCHOR.pop(gid, None)
+      seen_games.add(gid)
+
       ta, tb = ev.get("team_a") or {}, ev.get("team_b") or {}
       home, away = ta.get("name", "?"), tb.get("name", "?")
       lb = row_for(home, away, lb_rows)
@@ -812,8 +897,9 @@ def poll_live():
           "goals": goals, "period_scores": ps, "tracker": payload,
       })
     return {"matches": matches}
-  except Exception:
-    return {"matches": []}
+  except Exception as exc:
+    # Ошибка не должна маскироваться под отсутствие матчей.
+    return {"matches": [], "error": str(exc)}
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -1134,9 +1220,14 @@ with tab_live:
              "по официальному «Времени в атаке» khl.ru (хозяева — зелёный, гости — красный). Обновление ~10 с.")
 
   def live_body():
-    ms = poll_live().get("matches", [])
+    live_result = poll_live()
+    ms = live_result.get("matches", [])
     if not ms:
-      st.info("Сейчас нет идущих матчей.")
+      err = live_result.get("error")
+      if err:
+        st.warning(f"Не удалось получить список live-матчей из API: {err}")
+      else:
+        st.info("Сейчас API не вернул матчи со статусом live. Проверьте обновление расписания и попробуйте обновить страницу.")
       return
     cols = st.columns(2)
     for i, m in enumerate(ms):
