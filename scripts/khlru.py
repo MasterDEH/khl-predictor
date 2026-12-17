@@ -26,8 +26,13 @@ def _from_event(event):
   """Берёт итоговую/самую свежую сводку, не смешивая её с периодными сводками."""
   if not isinstance(event, dict):
     return None
+  if isinstance(event.get("event"), dict):
+    event = event["event"]
   candidates = []
-  for e in event.get("text_events") or []:
+  raw_events = event.get("text_events") or event.get("events") or []
+  if isinstance(raw_events, dict):
+    raw_events = raw_events.get("items") or raw_events.get("events") or []
+  for e in raw_events if isinstance(raw_events, list) else []:
     if not isinstance(e, dict):
       continue
     text = str(e.get("text") or "")
@@ -43,12 +48,12 @@ def _from_event(event):
     # Итоговая сводка содержит «Статистика матча», периодные и промежуточные
     # сводки — отдельные подписи. Предпочитаем итоговую, затем наиболее позднюю.
     label = text.lower()
-    rank = 2 if "статистика матча:" in label else (1 if "после" in label else 0)
+    rank = 3 if "статистика матча:" in label else (2 if "после трех периодов" in label or "после трёх периодов" in label else (1 if "после" in label else 0))
     order = e.get("seconds") if isinstance(e.get("seconds"), (int, float)) else 0
     candidates.append((rank, order, left, right, lh, la))
   latest_state = ""
-  states = [e for e in (event.get("text_events") or [])
-            if isinstance(e, dict) and str(e.get("type") or "").lower() == "state"]
+  states = [e for e in raw_events if isinstance(e, dict)
+            and str(e.get("type") or "").lower() == "state"]
   if states:
     states.sort(key=lambda e: e.get("seconds") if isinstance(e.get("seconds"), (int, float)) else -1)
     latest_state = str(states[-1].get("text") or "").lower()
