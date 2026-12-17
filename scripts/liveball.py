@@ -1,6 +1,6 @@
-# scripts/liveball.py — factual scoreboard fallback (status / minute / score) с liveball.sx.
-# Парсим только фактические данные табло (счёт, статус, минута) — они не являются объектом
-# авторского права; видеоплееры сайта НЕ встраиваем и не проксируем.
+# scripts/liveball.py — factual scoreboard fallback (status / period / clock / score) с liveball.sx.
+# Парсим только фактические данные табло — они не являются объектом авторского права;
+# видеоплееры сайта НЕ встраиваем и не проксируем.
 import re
 from pathlib import Path
 
@@ -39,6 +39,7 @@ ALIASES = {
     "Югра Ханты-Мансийск": "Югра",
 }
 SCORE_RE = re.compile(r"^(\d+|–|-)\s*:\s*(\d+|–|-)$")
+TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 
 def _teams():
@@ -51,6 +52,10 @@ def _teams():
 
 def _norm(name):
   return ALIASES.get(name, name)
+
+
+def _is_time(tok):
+  return bool(TIME_RE.match(tok or ""))
 
 
 @st.cache_data(ttl=20, show_spinner=False)
@@ -71,17 +76,42 @@ def liveball_rows():
     if home in teams and SCORE_RE.match(toks[i + 1]):
       away = _norm(toks[i + 2])
       if away in teams:
-        status = toks[i - 1] if i > 0 else ""
-        if re.match(r"^\d{1,2}:\d{2}$", status) or status in ("→", ""):
-          status = ""
-        m_min = re.search(r"(\d+)\s*'", status)
-        m_clk = re.search(r"(\d{1,2}):(\d{2})", status)
-        minute = int(m_min.group(1)) if m_min else (int(m_clk.group(1)) + 1 if m_clk else None)
         sh, sa = (x.strip() for x in toks[i + 1].split(":"))
+        live_score = sh.isdigit() and sa.isdigit()
+        prev1 = toks[i - 1] if i > 0 else ""
+        prev2 = toks[i - 2] if i > 1 else ""
+        clock_sec = None
+        status = ""
+        period = None
+        minute = None
+        if live_score:
+          # у идущего матча preceding time-токен — это игровые часы периода, а не время старта
+          if _is_time(prev1):
+            mm, ss = (int(x) for x in prev1.split(":"))
+            clock_sec = mm * 60 + ss
+            minute = mm + 1
+            status = prev2 if (prev2 and not _is_time(prev2) and prev2 != "→") else ""
+          else:
+            status = prev1 if (prev1 and not _is_time(prev1) and prev1 != "→") else ""
+            m_min = re.search(r"(\d+)\s*'", status)
+            m_clk = TIME_RE.search(status)
+            if m_min:
+              minute = int(m_min.group(1))
+            elif m_clk:
+              clock_sec = int(m_clk.group(1)) * 60 + int(m_clk.group(2))
+              minute = int(m_clk.group(1)) + 1
+          m_per = re.search(r"(\d)\s*-?\s*(й|ый)?\s*период", status.lower())
+          if m_per:
+            period = int(m_per.group(1))
+          elif "овертайм" in status.lower():
+            period = 4
+          elif "буллит" in status.lower():
+            period = 5
         rows.append({"home": home, "away": away,
                      "score_h": int(sh) if sh.isdigit() else None,
                      "score_a": int(sa) if sa.isdigit() else None,
-                     "status": status, "minute": minute})
+                     "status": status, "minute": minute,
+                     "clock_sec": clock_sec, "period": period})
         i += 3
         continue
     i += 1

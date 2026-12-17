@@ -39,6 +39,8 @@ STAKE = 10.0
 EDGE_MIN = 4.5
 PROB_MIN = 45.0
 ARCHIVE_EDGE = 0.0
+POSS_HOME = "#22c55e"   # владение хозяев — зелёный
+POSS_AWAY = "#ef4444"   # владение гостей — красный
 
 TEAM_COLORS = {
     "Сибирь": "#0b57d0", "Амур": "#f97316", "СКА": "#d0021b", "ЦСКА": "#c8102e",
@@ -274,19 +276,26 @@ def current_game_sec(ev):
   return sec
 
 
-def period_label(ev, lb=None):
-  label = None
+def ev_period(ev):
   p = ev.get("period")
   if isinstance(p, (int, float)):
     p = int(p)
-    if p in (1, 2, 3):
-      label = f"{p}-й период"
-    elif p == 4:
-      label = "овертайм"
-    elif p == 5:
-      label = "буллиты"
-    elif p in (10, 20, 30):
-      label = "перерыв"
+    if p in (1, 2, 3, 4, 5):
+      return p
+    if p in (10, 20, 30):
+      return p // 10
+  return None
+
+
+def period_label(ev, lb=None):
+  per = (lb or {}).get("period") or ev_period(ev)
+  label = None
+  if per in (1, 2, 3):
+    label = f"{per}-й период"
+  elif per == 4:
+    label = "овертайм"
+  elif per == 5:
+    label = "буллиты"
   if label is None:
     for e in (ev.get("text_events") or []):
       t = str(e.get("text") or "").lower()
@@ -312,13 +321,17 @@ def period_label(ev, lb=None):
     elif "буллит" in s:
       label = "буллиты"
   label = label or "—"
-  minute = lb.get("minute") if lb else None
+  # минута: приоритет — живые часы периода с табло, иначе абсолютные часы API минус начало периода
+  minute = None
+  if lb and lb.get("clock_sec") is not None:
+    minute = lb["clock_sec"] // 60 + 1
+  elif lb and lb.get("minute"):
+    minute = lb["minute"]
   if minute is None and ("период" in label or label in ("овертайм", "буллиты")):
     sec = current_game_sec(ev)
     if sec is not None:
-      per = ev.get("period")
-      per = int(per) if isinstance(per, (int, float)) and 1 <= int(per) <= 5 else min(5, sec // 1200 + 1)
-      within = sec - (per - 1) * 1200 if per <= 3 else sec - 3600
+      p = per or min(5, sec // 1200 + 1)
+      within = sec - (p - 1) * 1200 if p <= 3 else sec - 3600
       minute = max(0, within) // 60 + 1
   if minute is not None and ("период" in label or label in ("овертайм", "буллиты")):
     label += f", {minute}'"
@@ -373,7 +386,14 @@ def build_goals(ev, home, away):
 
 
 def tracker_payload(ev, home, away, ta, tb, lb):
-  clock = current_game_sec(ev) or 0
+  lb = lb or {}
+  per = lb.get("period") or ev_period(ev) or 1
+  if lb.get("clock_sec") is not None:
+    within = lb["clock_sec"]
+    clock = (per - 1) * 1200 + within if per <= 3 else 3600 + within
+  else:
+    clock = current_game_sec(ev) or 0
+    within = max(0, clock - (per - 1) * 1200) if per <= 3 else max(0, clock - 3600)
   label = period_label(ev, lb)
   sc = str(ev.get("sscore") or ev.get("score") or "0:0")
   sh, sa = 0, 0
@@ -382,9 +402,8 @@ def tracker_payload(ev, home, away, ta, tb, lb):
       sh, sa = (int(x) for x in sc.split(":")[:2])
     except ValueError:
       pass
-  if lb and lb.get("score_h") is not None:
+  if lb.get("score_h") is not None:
     sh, sa = lb["score_h"], lb["score_a"]
-  # удаления и таймеры
   pens = []
   for v in (ev.get("violations") or []):
     start = clock_sec(v)
@@ -406,9 +425,10 @@ def tracker_payload(ev, home, away, ta, tb, lb):
       side = "home" if tid == ta.get("id") else ("away" if tid == tb.get("id") else "home")
     pens.append({"side": side, "name": (v.get("violator") or {}).get("name") or "",
                  "remain": remain, "total": total})
-  pp_home = sum(1 for p in pens if p["side"] == "away") > sum(1 for p in pens if p["side"] == "home")
-  pp_away = sum(1 for p in pens if p["side"] == "home") > sum(1 for p in pens if p["side"] == "away")
-  # зональные события для шайбы и владения
+  n_home_pen = sum(1 for p in pens if p["side"] == "home")
+  n_away_pen = sum(1 for p in pens if p["side"] == "away")
+  pp_home = n_away_pen > n_home_pen
+  pp_away = n_home_pen > n_away_pen
   events, weight = [], {"home": 0, "away": 0}
   for e in (ev.get("text_events") or []):
     t = clock_sec(e)
@@ -416,8 +436,7 @@ def tracker_payload(ev, home, away, ta, tb, lb):
       continue
     txt = str(e.get("text") or "")
     low = txt.lower()
-    prefix = txt.split(":")[0].strip()
-    side = "home" if (home in prefix or prefix in home) else ("away" if (away in prefix or prefix in away) else None)
+    side = "home" if home in txt else ("away" if away in txt else None)
     if low.startswith("гол") or "забивает" in low:
       kind, zone = "goal", (side or "home")
       weight[zone] += 3
@@ -427,7 +446,7 @@ def tracker_payload(ev, home, away, ta, tb, lb):
         weight[side] += 2
     elif "вбрасывание" in low:
       kind, zone = "faceoff", "neutral"
-    elif "атака" in low or "зона" in low:
+    elif "атака" in low or "зона" in low or "синяя" in low:
       kind, zone = "attack", (side or "neutral")
       if side:
         weight[side] += 1
@@ -436,12 +455,13 @@ def tracker_payload(ev, home, away, ta, tb, lb):
     events.append({"t": t, "zone": zone, "kind": kind, "side": side or "neutral"})
   events.sort(key=lambda x: x["t"])
   tot = weight["home"] + weight["away"]
-  poss_h = round(100 * weight["home"] / tot) if tot else 50
-  # центральный статус
+  if tot:
+    poss_h = round(100 * weight["home"] / tot)
+  else:
+    poss_h = 58 if pp_home else (42 if pp_away else 50)
+  poss_h = min(85, max(15, poss_h))
   if "перерыв" in label:
-    p = ev.get("period")
-    cur = int(p) // 10 if isinstance(p, (int, float)) and int(p) >= 10 else 1
-    status = f"До начала {cur + 1}-го периода"
+    status = f"До начала {min(3, per + 1)}-го периода"
   else:
     status = label
   return {
@@ -492,7 +512,9 @@ svg{{display:block;width:100%;height:auto}}
 .poss{{margin-top:10px}}
 .possbar{{display:flex;height:10px;border-radius:999px;overflow:hidden;border:1px solid #1d3a52}}
 .possbar div{{transition:width .6s ease}}
-.posslabel{{display:flex;justify-content:space-between;font-size:12px;color:#8fa8bd;margin-top:4px}}
+.posslabel{{display:flex;justify-content:space-between;font-size:12px;margin-top:4px;font-weight:700}}
+.posslabel .h{{color:{POSS_HOME}}} .posslabel .a{{color:{POSS_AWAY}}}
+.posslabel .c{{color:#8fa8bd;font-weight:600}}
 </style></head><body>
 <div class="sb">
   <div class="team"><span class="dot" style="background:{p['home_color']};color:{p['home_color']}"></span>{esc(p['home'])} {pp_h}</div>
@@ -532,8 +554,8 @@ svg{{display:block;width:100%;height:auto}}
   </div>
 </div>
 <div class="poss">
-  <div class="possbar"><div style="background:{p['home_color']};width:{p['poss_h']}%"></div><div style="background:{p['away_color']};width:{p['poss_a']}%"></div></div>
-  <div class="posslabel"><span>{esc(p['home'])} {p['poss_h']}%</span><span>владение шайбой</span><span>{esc(p['away'])} {p['poss_a']}%</span></div>
+  <div class="possbar"><div style="background:{POSS_HOME};width:{p['poss_h']}%"></div><div style="background:{POSS_AWAY};width:{p['poss_a']}%"></div></div>
+  <div class="posslabel"><span class="h">{esc(p['home'])} {p['poss_h']}%</span><span class="c">владение шайбой</span><span class="a">{esc(p['away'])} {p['poss_a']}%</span></div>
 </div>
 <script>
 const D = {data};
@@ -550,9 +572,17 @@ function renderPens(){{
 }}
 function target(now){{
   const clock = D.clock_sec + (now - startWall)/1000;
-  let zone = 'neutral';
-  for (const e of D.events){{ if (e.t <= clock) zone = e.zone; else break; }}
-  return {{zone, clock}};
+  if (D.events.length){{
+    let zone = 'neutral';
+    for (const e of D.events){{ if (e.t <= clock) zone = e.zone; else break; }}
+    return {{zone, clock}};
+  }}
+  // нет зональных событий в ленте — ведём шайбу по циклу зон, смещённому к владеющей/PP стороне
+  const order = ['home','neutral','away','neutral'];
+  let idx = Math.floor(clock/35) % 4;
+  if (D.pp_home && idx===2) idx=0;
+  if (D.pp_away && idx===0) idx=2;
+  return {{zone: order[idx], clock}};
 }}
 function frame(now){{
   const dt = Math.min(0.1,(now-last)/1000); last = now;
@@ -1033,8 +1063,8 @@ with tab_stats:
         st.rerun()
 
 with tab_live:
-  st.caption("Интерактивный 2D-трекер: табло с PP, площадка, таймеры удалений, шайба по зонам и владение. "
-             "Обновление ~10 с.")
+  st.caption("Интерактивный 2D-трекер: табло с PP, площадка, таймеры удалений, шайба по зонам и владение "
+             "(хозяева — зелёный, гости — красный). Обновление ~10 с.")
 
   def live_body():
     ms = poll_live().get("matches", [])
