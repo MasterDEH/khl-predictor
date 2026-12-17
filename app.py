@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from value_engine import row_value  # noqa: E402
 from store import load_manual, save_manual, load_journal, save_journal  # noqa: E402
 from liveball import liveball_rows, row_for  # noqa: E402
+from khlru import khlru_live  # noqa: E402
 
 PRED = ROOT / "data" / "features" / "next_predictions.csv"
 FEAT = ROOT / "data" / "features" / "matches.csv"
@@ -291,29 +292,25 @@ def period_len(per):
   return 1200 if (per or 1) <= 3 else 300
 
 
-def game_clock(ev, lb, gid):
-  # Возвращает (абсолютные секунды матча, минута периода).
-  # Часы табло liveball — обратный отсчёт периода; official API — абсолютное время.
-  per = (lb or {}).get("period") or ev_period(ev) or 1
+def game_clock(ev, kr, gid):
+  # Часы периода: приоритет — официальное табло khl.ru (прямой отсчёт),
+  # иначе абсолютное время API с интерполяцией от момента опроса.
+  per = (kr or {}).get("period") or ev_period(ev) or 1
   plen = period_len(per)
-  if lb and lb.get("clock_sec") is not None:
-    within = min(plen, max(0, plen - lb["clock_sec"]))
-    return (per - 1) * 1200 + within if per <= 3 else 3600 + within, within // 60 + 1
-  if lb and lb.get("minute"):
-    within = min(plen, max(0, (lb["minute"] - 1) * 60))
-    return (per - 1) * 1200 + within if per <= 3 else 3600 + within, lb["minute"]
-  anchor = CLOCK_ANCHOR.get(gid)
-  if anchor:
-    sec = anchor[0] + (time.time() - anchor[1])
-  else:
-    sec = current_game_sec(ev) or 0
   base = (per - 1) * 1200 if per <= 3 else 3600
-  within = min(plen, max(0, sec - base))
+  if kr and kr.get("clock_sec") is not None:
+    within = min(plen, max(0, kr["clock_sec"]))
+  else:
+    anchor = CLOCK_ANCHOR.get(gid)
+    sec = anchor[0] + (time.time() - anchor[1]) if anchor else (current_game_sec(ev) or 0)
+    within = min(plen, max(0, sec - base))
   return base + within, within // 60 + 1
 
 
-def period_label(ev, lb=None, gid=None):
-  per = (lb or {}).get("period") or ev_period(ev)
+def period_label(ev, lb=None, kr=None, gid=None):
+  lb = lb or {}
+  kr = kr or {}
+  per = kr.get("period") or lb.get("period") or ev_period(ev)
   label = None
   if per in (1, 2, 3):
     label = f"{per}-й период"
@@ -337,17 +334,15 @@ def period_label(ev, lb=None, gid=None):
         label = "перерыв"
       elif "начало игры" in t and label is None:
         label = "скоро начало"
-  if lb and lb.get("status"):
-    s = lb["status"].lower()
-    if "перерыв" in s:
-      label = "перерыв"
-    elif "овертайм" in s:
-      label = "овертайм"
-    elif "буллит" in s:
-      label = "буллиты"
+  if kr.get("intermission") or "перерыв" in str(lb.get("status") or "").lower():
+    label = "перерыв"
+  elif "овертайм" in str(lb.get("status") or "").lower():
+    label = "овертайм"
+  elif "буллит" in str(lb.get("status") or "").lower():
+    label = "буллиты"
   label = label or "—"
   if "период" in label or label in ("овертайм", "буллиты"):
-    _, minute = game_clock(ev, lb, gid)
+    _, minute = game_clock(ev, kr, gid)
     label += f", {minute}'"
   return label
 
@@ -399,11 +394,12 @@ def build_goals(ev, home, away):
   return goals, ps
 
 
-def tracker_payload(ev, home, away, ta, tb, lb, gid):
+def tracker_payload(ev, home, away, ta, tb, lb, kr, gid):
   lb = lb or {}
-  per = lb.get("period") or ev_period(ev) or 1
-  clock, minute = game_clock(ev, lb, gid)
-  label = period_label(ev, lb, gid)
+  kr = kr or {}
+  per = kr.get("period") or lb.get("period") or ev_period(ev) or 1
+  clock, minute = game_clock(ev, kr, gid)
+  label = period_label(ev, lb, kr, gid)
   sc = str(ev.get("sscore") or ev.get("score") or "0:0")
   sh, sa = 0, 0
   if ":" in sc:
@@ -463,12 +459,14 @@ def tracker_payload(ev, home, away, ta, tb, lb, gid):
       continue
     events.append({"t": t, "zone": zone, "kind": kind, "side": side or "neutral"})
   events.sort(key=lambda x: x["t"])
-  tot = weight["home"] + weight["away"]
-  if tot:
-    poss_h = round(100 * weight["home"] / tot)
+  attack_h = kr.get("attack_h")
+  attack_a = kr.get("attack_a")
+  if attack_h is not None and attack_a is not None and (attack_h + attack_a) > 0:
+    poss_h = round(100 * attack_h / (attack_h + attack_a))
   else:
-    poss_h = 58 if pp_home else (42 if pp_away else 50)
-  poss_h = min(85, max(15, poss_h))
+    tot = weight["home"] + weight["away"]
+    poss_h = round(100 * weight["home"] / tot) if tot else (58 if pp_home else (42 if pp_away else 50))
+  poss_h = min(90, max(10, poss_h))
   if "перерыв" in label:
     status = f"До начала {min(3, per + 1)}-го периода"
   else:
@@ -481,12 +479,15 @@ def tracker_payload(ev, home, away, ta, tb, lb, gid):
       "clock_sec": clock, "clock_label": label, "status_center": status,
       "penalties": pens, "events": events,
       "poss_h": poss_h, "poss_a": 100 - poss_h,
+      "attack_h_s": kr.get("attack_h_s") or "", "attack_a_s": kr.get("attack_a_s") or "",
   }
 
 
 def tracker_html(p):
   pp_h = '<span class="pp">PP</span>' if p["pp_home"] else ""
   pp_a = '<span class="pp">PP</span>' if p["pp_away"] else ""
+  attack = (f'<div class="attack">Время в атаке&nbsp; <b>{esc(p["attack_h_s"])}</b> : '
+            f'<b>{esc(p["attack_a_s"])}</b></div>') if p.get("attack_h_s") else ""
   data = json.dumps(p, ensure_ascii=False)
   return f"""<!doctype html><html><head><meta charset="utf-8"><style>
 *{{box-sizing:border-box;margin:0}}
@@ -524,6 +525,8 @@ svg{{display:block;width:100%;height:auto}}
 .posslabel{{display:flex;justify-content:space-between;font-size:12px;margin-top:4px;font-weight:700}}
 .posslabel .h{{color:{POSS_HOME}}} .posslabel .a{{color:{POSS_AWAY}}}
 .posslabel .c{{color:#8fa8bd;font-weight:600}}
+.attack{{text-align:center;color:#8fa8bd;font-size:11px;margin-top:3px}}
+.attack b{{color:#e2e8f0;font-family:ui-monospace,Menlo,monospace}}
 </style></head><body>
 <div class="sb">
   <div class="team"><span class="dot" style="background:{p['home_color']};color:{p['home_color']}"></span>{esc(p['home'])} {pp_h}</div>
@@ -565,6 +568,7 @@ svg{{display:block;width:100%;height:auto}}
 <div class="poss">
   <div class="possbar"><div style="background:{POSS_HOME};width:{p['poss_h']}%"></div><div style="background:{POSS_AWAY};width:{p['poss_a']}%"></div></div>
   <div class="posslabel"><span class="h">{esc(p['home'])} {p['poss_h']}%</span><span class="c">владение шайбой</span><span class="a">{esc(p['away'])} {p['poss_a']}%</span></div>
+  {attack}
 </div>
 <script>
 const D = {data};
@@ -708,8 +712,9 @@ def poll_live():
       ta, tb = ev.get("team_a") or {}, ev.get("team_b") or {}
       home, away = ta.get("name", "?"), tb.get("name", "?")
       lb = row_for(home, away, lb_rows)
+      kr = khlru_live(gid)
       goals, ps = build_goals(ev, home, away)
-      payload = tracker_payload(ev, home, away, ta, tb, lb, gid)
+      payload = tracker_payload(ev, home, away, ta, tb, lb, kr, gid)
       matches.append({
           "gid": gid, "home": home, "away": away,
           "goals": goals, "period_scores": ps, "tracker": payload,
@@ -1034,7 +1039,7 @@ with tab_stats:
 
 with tab_live:
   st.caption("Интерактивный 2D-трекер: табло с PP, площадка, таймеры удалений, шайба по зонам и владение "
-             "(хозяева — зелёный, гости — красный). Обновление ~10 с.")
+             "по официальному «Времени в атаке» khl.ru (хозяева — зелёный, гости — красный). Обновление ~10 с.")
 
   def live_body():
     ms = poll_live().get("matches", [])
@@ -1044,7 +1049,7 @@ with tab_live:
     cols = st.columns(2)
     for i, m in enumerate(ms):
       with cols[i % 2]:
-        components.html(tracker_html(m["tracker"]), height=470)
+        components.html(tracker_html(m["tracker"]), height=490)
         st.markdown(goals_html(m), unsafe_allow_html=True)
 
   (st.fragment(run_every=10)(live_body) if hasattr(st, "fragment") else live_body)()
