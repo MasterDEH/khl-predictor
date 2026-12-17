@@ -237,9 +237,14 @@ def clock_sec(obj):
     return None
   for k in ("time_s", "time", "game_time", "clock", "period_time", "match_time",
             "timer", "game_clock", "current_time"):
-    s = parse_clock(obj.get(k))
-    if s is not None:
-      return s
+    value = obj.get(k)
+    parsed = parse_clock(value)
+    if parsed is not None:
+      return parsed
+    # В массиве goals API поле time — числовое абсолютное время матча в секундах.
+    if k in ("time", "game_time", "period_time", "match_time", "game_clock", "current_time") \
+        and isinstance(value, (int, float)) and value >= 0:
+      return int(value)
   # В text_events поле seconds — монотонное абсолютное время матча.
   for k in ("seconds", "sec", "second", "elapsed"):
     v = obj.get(k)
@@ -249,30 +254,43 @@ def clock_sec(obj):
 
 
 def current_game_sec(ev):
-  """Абсолютное игровое время. Не использует time_s у служебных state-событий."""
-  sec = clock_sec(ev)
-  if sec is not None:
-    return sec
-  for k in ("time", "game_time", "clock", "timer"):
-    v = ev.get(k)
-    if isinstance(v, dict):
-      sec = clock_sec(v)
-      if sec is not None:
-        return sec
-  candidates = []
-  for e in (ev.get("text_events") or []):
-    if not isinstance(e, dict):
+  """Последнее известное абсолютное игровое время, не используя ошибочные state time_s."""
+  if not isinstance(ev, dict):
+    return None
+  # Явные поля текущего таймера, если API их отдаёт.
+  for key in ("game_time_seconds", "current_time_seconds", "elapsed_seconds", "match_seconds"):
+    value = ev.get(key)
+    if isinstance(value, (int, float)) and value >= 0:
+      return int(value)
+  for key in ("time", "game_time", "clock", "timer", "game_clock", "current_time"):
+    value = ev.get(key)
+    parsed = parse_clock(value)
+    if parsed is not None:
+      return parsed
+    if key in ("game_time", "game_clock", "current_time") and isinstance(value, (int, float)) and value >= 0:
+      return int(value)
+
+  # Секунды событий — абсолютная шкала матча (например, 3493 = 58:13).
+  # Для текущего таймера берём последнее событие по seconds, а не ошибочный
+  # time_s из служебных state-событий.
+  timed = []
+  for event in (ev.get("text_events") or []):
+    if not isinstance(event, dict) or str(event.get("type") or "").lower() in ("state", "info"):
       continue
-    # seconds в API — абсолютная шкала; time_s у state-событий в некоторых
-    # матчах содержит некорректные значения, поэтому не используем его.
-    v = e.get("seconds")
-    if isinstance(v, (int, float)) and v >= 0:
-      candidates.append(int(v))
-    elif str(e.get("type") or "").lower() not in ("state", "info"):
-      parsed = parse_clock(e.get("time_s"))
+    value = event.get("seconds")
+    if isinstance(value, (int, float)) and value >= 0:
+      timed.append(int(value))
+    else:
+      parsed = parse_clock(event.get("time_s"))
       if parsed is not None:
-        candidates.append(parsed)
-  return max(candidates) if candidates else None
+        timed.append(parsed)
+  # Некоторые версии event_v2 содержат время голов в отдельном массиве.
+  for goal in (ev.get("goals") or []):
+    if isinstance(goal, dict):
+      value = clock_sec(goal)
+      if value is not None:
+        timed.append(value)
+  return max(timed) if timed else None
 
 
 def ev_period(ev):
@@ -314,8 +332,10 @@ def game_clock(ev, lb, gid):
   base = (per - 1) * 1200 if per <= 3 else 3600 + (per - 4) * 300
   anchor = CLOCK_ANCHOR.get(gid)
   sec = anchor[0] + (time.time() - anchor[1]) if anchor else current_game_sec(ev)
+  # Если период уже известен, но в ленте ещё нет игровых событий,
+  # показываем начало периода, а не скрываем минуту полностью.
   if sec is None:
-    return None, None
+    sec = base
   within = int(min(plen, max(0, sec - base)))
   minute = min(plen // 60, within // 60 + 1)
   return base + within, minute
@@ -356,55 +376,106 @@ def period_label(ev, lb=None, kr=None, gid=None):
 
 
 def build_goals(ev, home, away):
-  tmap = {}
-  for e in (ev.get("text_events") or []):
-    txt = str(e.get("text") or "")
-    is_goal = (str(e.get("type") or "").lower() in ("goal", "гол")
-               or txt.lower().startswith("гол") or "забивает" in txt.lower())
-    if not is_goal:
-      continue
-    sc = str(e.get("score") or "")
-    if not sc:
-      m = re.search(r"(\d+:\d+)", txt)
-      sc = m.group(1) if m else ""
-    if sc:
-      tmap.setdefault(sc, e.get("time_s") or e.get("seconds"))
-  parsed = []
-  for g in (ev.get("goals") or []):
-    sc = str(g.get("score") or "")
-    if ":" not in sc:
-      continue
+  """Строит список голов из goals; если массива нет — восстанавливает из text_events."""
+  candidates = []
+  seen = set()
+
+  def add_goal(score, sec, period, scorer="?", team_hint="", team_id=None):
+    score = str(score or "").strip()
+    if not re.fullmatch(r"\d+\s*:\s*\d+", score):
+      return
+    score = re.sub(r"\s+", "", score)
     try:
-      h, a = (int(x) for x in sc.split(":")[:2])
+      h, a = (int(x) for x in score.split(":"))
     except ValueError:
+      return
+    if sec is not None:
+      try:
+        sec = int(sec)
+      except (TypeError, ValueError):
+        sec = None
+    try:
+      period = int(period) if period is not None else None
+    except (TypeError, ValueError):
+      period = None
+    key = (score, sec)
+    if key in seen:
+      return
+    seen.add(key)
+    candidates.append({"score": score, "h": h, "a": a, "sec": sec,
+                       "period": period, "scorer": str(scorer or "?"),
+                       "team_hint": str(team_hint or ""), "team_id": team_id})
+
+  # Основной источник: goals[].time — числовое абсолютное время матча,
+  # goals[].period — период гола.
+  for goal in (ev.get("goals") or []):
+    if not isinstance(goal, dict):
       continue
-    parsed.append((h + a, h, a, g, sc))
-  parsed.sort(key=lambda t: (t[0], t[1]))
-  goals, per, prev = [], {}, (0, 0)
-  for total, h, a, g, sc in parsed:
-    team = home if h > prev[0] else (away if a > prev[1] else "?")
-    sec = clock_sec(g)
-    if sec is None:
-      tv = tmap.get(sc)
-      sec = parse_clock(tv) if isinstance(tv, str) else (int(tv) if isinstance(tv, (int, float)) else None)
+    author = goal.get("author") or {}
+    add_goal(goal.get("score"), clock_sec(goal), goal.get("period"),
+             author.get("name") or "?", "", author.get("team_id"))
+
+  # Резерв/дополнение: события текстовой трансляции.
+  for event in (ev.get("text_events") or []):
+    if not isinstance(event, dict):
+      continue
+    txt = str(event.get("text") or "")
+    typ = str(event.get("type") or "").lower()
+    if typ not in ("goal", "гол") and "изменение счета" not in txt.lower() and not txt.lower().startswith("гол"):
+      continue
+    score = event.get("score")
+    if not score:
+      match = re.search(r"(\d+\s*:\s*\d+)", txt)
+      score = match.group(1) if match else None
+    scorer = (event.get("author") or {}).get("name") if isinstance(event.get("author"), dict) else None
+    if not scorer:
+      match = re.search(r"\d+\s*:\s*\d+\.\s*(.*?)(?:\s*\(|\.\s*[^.]+$)", txt)
+      scorer = match.group(1).strip(" .") if match else "?"
+    add_goal(score, event.get("seconds") if event.get("seconds") is not None else parse_clock(event.get("time_s")),
+             event.get("period"), scorer, txt)
+
+  candidates.sort(key=lambda item: (item["sec"] is None, item["sec"] if item["sec"] is not None else 10**12))
+  goals, period_scores, prev = [], {}, (0, 0)
+  for item in candidates:
+    h, a = item["h"], item["a"]
+    # Команда определяется по изменению счёта; текст/ID — резерв при пропусках.
+    if h > prev[0]:
+      team = home
+    elif a > prev[1]:
+      team = away
+    elif home in item["team_hint"]:
+      team = home
+    elif away in item["team_hint"]:
+      team = away
+    else:
+      team = "?"
+    per = item["period"]
+    sec = item["sec"]
+    if per not in (1, 2, 3, 4, 5) and sec is not None:
+      per = min(5, sec // 1200 + 1) if sec < 3600 else min(5, 4 + (sec - 3600) // 300 + 1)
     minute = None
     if sec is not None:
-      # Для абсолютной шкалы матча определяем минуту внутри периода.
-      period_base = (sec // 1200) * 1200 if sec < 3600 else 3600
-      within = max(0, sec - period_base)
-      minute = within // 60 + (1 if within % 60 else 0)
-    goals.append({"min": minute, "name": (g.get("author") or {}).get("name") or "?",
-                  "team": team, "score": sc})
-    if sec is not None and sec < 3600:
-      p = min(3, sec // 1200 + 1)
-      d = per.setdefault(p, [0, 0])
-      d[0] += h - prev[0]
-      d[1] += a - prev[1]
+      if per in (1, 2, 3):
+        within = max(0, sec - (per - 1) * 1200)
+      elif per in (4, 5):
+        within = max(0, sec - 3600 - (per - 4) * 300)
+      else:
+        within = sec % 1200
+      minute = within // 60 + 1
+    goals.append({"min": minute, "name": item["scorer"], "team": team, "score": item["score"]})
+    if per in (1, 2, 3):
+      delta_h, delta_a = h - prev[0], a - prev[1]
+      row = period_scores.setdefault(per, [0, 0])
+      row[0] += max(0, delta_h)
+      row[1] += max(0, delta_a)
     prev = (h, a)
-  cur = ev.get("period")
-  cur = int(cur) if isinstance(cur, (int, float)) and 1 <= int(cur) <= 3 else (max(per) if per else 1)
-  ps = [f"{per.get(p, [0, 0])[0]}:{per.get(p, [0, 0])[1]}" for p in range(1, cur + 1)]
-  return goals, ps
+
+  current = ev_period(ev)
+  if current not in (1, 2, 3):
+    current = max(period_scores) if period_scores else 3 if goals and any(g["min"] for g in goals) else 1
+  period_lines = [f"{period_scores.get(p, [0, 0])[0]}:{period_scores.get(p, [0, 0])[1]}"
+                  for p in range(1, current + 1)]
+  return goals, period_lines
 
 
 def zone_sequence(poss_h):
@@ -582,7 +653,6 @@ svg{{display:block;width:100%;height:auto}}
     <circle id="puckglow" r="11" fill="none" stroke="rgba(34,211,238,.35)" stroke-width="1.5"/>
   </svg>
   <div class="pens" id="pens"></div>
-  <div class="note" style="text-align:center;padding:4px 0">Схематичная анимация по событиям матча; координаты шайбы API не передаёт.</div>
   <div class="zones">
     <span class="zone" id="z-home">Атака {esc(p['home'])}</span>
     <span class="zone" id="z-neutral">Нейтральная</span>
@@ -1216,8 +1286,8 @@ with tab_stats:
             "заранее зафиксированы прогноз и линия (край > 4.5 п.п., вероятность ≥ 45%).")
 
 with tab_live:
-  st.caption("Интерактивный 2D-трекер: табло с PP, площадка, таймеры удалений, шайба по зонам и владение "
-             "по официальному «Времени в атаке» khl.ru (хозяева — зелёный, гости — красный). Обновление ~10 с.")
+  st.caption("Интерактивный 2D-трекер: табло с PP, площадка, таймеры удалений и контроль шайбы по статистике API. "
+             "Хозяева — зелёный, гости — красный. Обновление ~10 с.")
 
   def live_body():
     live_result = poll_live()

@@ -46,11 +46,23 @@ def _from_event(event):
     rank = 2 if "статистика матча:" in label else (1 if "после" in label else 0)
     order = e.get("seconds") if isinstance(e.get("seconds"), (int, float)) else 0
     candidates.append((rank, order, left, right, lh, la))
+  latest_state = ""
+  states = [e for e in (event.get("text_events") or [])
+            if isinstance(e, dict) and str(e.get("type") or "").lower() == "state"]
+  if states:
+    states.sort(key=lambda e: e.get("seconds") if isinstance(e.get("seconds"), (int, float)) else -1)
+    latest_state = str(states[-1].get("text") or "").lower()
+  intermission = "окончание" in latest_state and "период" in latest_state
   if not candidates:
+    # Не обращаемся к HTML-странице, если API уже передал состояние матча:
+    # на ней могут оставаться старые слова «Перерыв».
+    if states or event.get("game_state_key"):
+      return {"attack_h": None, "attack_a": None, "attack_h_s": "",
+              "attack_a_s": "", "intermission": intermission}
     return None
   _, _, left, right, lh, la = max(candidates, key=lambda x: (x[0], x[1]))
   return {"attack_h": lh, "attack_a": la,
-          "attack_h_s": left, "attack_a_s": right, "intermission": False}
+          "attack_h_s": left, "attack_a_s": right, "intermission": intermission}
 
 
 @st.cache_data(ttl=20, show_spinner=False)
