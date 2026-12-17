@@ -17,8 +17,7 @@ import streamlit.components.v1 as components
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from value_engine import row_value  # noqa: E402
-from store import (load_manual, save_manual, load_marks, save_mark,  # noqa: E402
-                   load_journal, save_journal, load_manual_bets, save_manual_bet)
+from store import load_manual, save_manual, load_journal, save_journal  # noqa: E402
 from liveball import liveball_rows, row_for  # noqa: E402
 
 PRED = ROOT / "data" / "features" / "next_predictions.csv"
@@ -39,8 +38,9 @@ STAKE = 10.0
 EDGE_MIN = 4.5
 PROB_MIN = 45.0
 ARCHIVE_EDGE = 0.0
-POSS_HOME = "#22c55e"   # владение хозяев — зелёный
-POSS_AWAY = "#ef4444"   # владение гостей — красный
+POSS_HOME = "#22c55e"
+POSS_AWAY = "#ef4444"
+CLOCK_ANCHOR = {}
 
 TEAM_COLORS = {
     "Сибирь": "#0b57d0", "Амур": "#f97316", "СКА": "#d0021b", "ЦСКА": "#c8102e",
@@ -287,7 +287,32 @@ def ev_period(ev):
   return None
 
 
-def period_label(ev, lb=None):
+def period_len(per):
+  return 1200 if (per or 1) <= 3 else 300
+
+
+def game_clock(ev, lb, gid):
+  # Возвращает (абсолютные секунды матча, минута периода).
+  # Часы табло liveball — обратный отсчёт периода; official API — абсолютное время.
+  per = (lb or {}).get("period") or ev_period(ev) or 1
+  plen = period_len(per)
+  if lb and lb.get("clock_sec") is not None:
+    within = min(plen, max(0, plen - lb["clock_sec"]))
+    return (per - 1) * 1200 + within if per <= 3 else 3600 + within, within // 60 + 1
+  if lb and lb.get("minute"):
+    within = min(plen, max(0, (lb["minute"] - 1) * 60))
+    return (per - 1) * 1200 + within if per <= 3 else 3600 + within, lb["minute"]
+  anchor = CLOCK_ANCHOR.get(gid)
+  if anchor:
+    sec = anchor[0] + (time.time() - anchor[1])
+  else:
+    sec = current_game_sec(ev) or 0
+  base = (per - 1) * 1200 if per <= 3 else 3600
+  within = min(plen, max(0, sec - base))
+  return base + within, within // 60 + 1
+
+
+def period_label(ev, lb=None, gid=None):
   per = (lb or {}).get("period") or ev_period(ev)
   label = None
   if per in (1, 2, 3):
@@ -321,19 +346,8 @@ def period_label(ev, lb=None):
     elif "буллит" in s:
       label = "буллиты"
   label = label or "—"
-  # минута: приоритет — живые часы периода с табло, иначе абсолютные часы API минус начало периода
-  minute = None
-  if lb and lb.get("clock_sec") is not None:
-    minute = lb["clock_sec"] // 60 + 1
-  elif lb and lb.get("minute"):
-    minute = lb["minute"]
-  if minute is None and ("период" in label or label in ("овертайм", "буллиты")):
-    sec = current_game_sec(ev)
-    if sec is not None:
-      p = per or min(5, sec // 1200 + 1)
-      within = sec - (p - 1) * 1200 if p <= 3 else sec - 3600
-      minute = max(0, within) // 60 + 1
-  if minute is not None and ("период" in label or label in ("овертайм", "буллиты")):
+  if "период" in label or label in ("овертайм", "буллиты"):
+    _, minute = game_clock(ev, lb, gid)
     label += f", {minute}'"
   return label
 
@@ -385,16 +399,11 @@ def build_goals(ev, home, away):
   return goals, ps
 
 
-def tracker_payload(ev, home, away, ta, tb, lb):
+def tracker_payload(ev, home, away, ta, tb, lb, gid):
   lb = lb or {}
   per = lb.get("period") or ev_period(ev) or 1
-  if lb.get("clock_sec") is not None:
-    within = lb["clock_sec"]
-    clock = (per - 1) * 1200 + within if per <= 3 else 3600 + within
-  else:
-    clock = current_game_sec(ev) or 0
-    within = max(0, clock - (per - 1) * 1200) if per <= 3 else max(0, clock - 3600)
-  label = period_label(ev, lb)
+  clock, minute = game_clock(ev, lb, gid)
+  label = period_label(ev, lb, gid)
   sc = str(ev.get("sscore") or ev.get("score") or "0:0")
   sh, sa = 0, 0
   if ":" in sc:
@@ -577,7 +586,6 @@ function target(now){{
     for (const e of D.events){{ if (e.t <= clock) zone = e.zone; else break; }}
     return {{zone, clock}};
   }}
-  // нет зональных событий в ленте — ведём шайбу по циклу зон, смещённому к владеющей/PP стороне
   const order = ['home','neutral','away','neutral'];
   let idx = Math.floor(clock/35) % 4;
   if (D.pp_home && idx===2) idx=0;
@@ -600,16 +608,6 @@ function frame(now){{
 }}
 renderPens(); requestAnimationFrame(frame);
 </script></body></html>"""
-
-
-def live_video_obj(ev):
-  if ev.get("iframe_code") or ev.get("iframe_url"):
-    return ev
-  for k in ("video", "live", "broadcast", "translation", "stream"):
-    v = ev.get(k)
-    if isinstance(v, dict) and (v.get("iframe_code") or v.get("iframe_url")):
-      return v
-  return None
 
 
 def goals_html(m):
@@ -695,7 +693,8 @@ def poll_live():
     lb_rows = liveball_rows()
     matches = []
     for r in win.itertuples(index=False):
-      ev = fetch_event(int(r.game_id))
+      gid = int(r.game_id)
+      ev = fetch_event(gid)
       if not ev:
         continue
       state = str(ev.get("game_state_key") or ev.get("state") or "").lower()
@@ -703,15 +702,17 @@ def poll_live():
       live = ("in_progress" in state) or ("live" in state) or (ev.get("period") and not finished)
       if not live or finished:
         continue
+      sec_abs = current_game_sec(ev)
+      if sec_abs is not None:
+        CLOCK_ANCHOR[gid] = (sec_abs, time.time())
       ta, tb = ev.get("team_a") or {}, ev.get("team_b") or {}
       home, away = ta.get("name", "?"), tb.get("name", "?")
       lb = row_for(home, away, lb_rows)
       goals, ps = build_goals(ev, home, away)
-      payload = tracker_payload(ev, home, away, ta, tb, lb)
+      payload = tracker_payload(ev, home, away, ta, tb, lb, gid)
       matches.append({
-          "gid": int(r.game_id), "home": home, "away": away,
-          "goals": goals, "period_scores": ps,
-          "video": live_video_obj(ev), "tracker": payload,
+          "gid": gid, "home": home, "away": away,
+          "goals": goals, "period_scores": ps, "tracker": payload,
       })
     return {"matches": matches}
   except Exception:
@@ -976,27 +977,10 @@ with tab_stats:
   st.markdown(
       f'<div class="note">Фиксированные правила: ставка {STAKE:.0f} ₽, край &gt; {EDGE_MIN:.1f} п.п., '
       f'вероятность стороны ≥ {PROB_MIN:.0f}%. Учитываются сыгранные матчи с доматчевой линией '
-      f'(из журнала прогнозов, сохранённой линии или ручного ввода). Метки архива сюда не попадают.</div>',
+      f'(из журнала прогнозов или сохранённой линии). Метки архива сюда не попадают.</div>',
       unsafe_allow_html=True)
 
   bets = settled_bets(games, odds, EDGE_MIN, PROB_MIN) if not games.empty else []
-  have = {b["gid"] for b in bets}
-  mbets = load_manual_bets()
-  if not games.empty:
-    fin = games[games["state"] == "finished"]
-    for r in fin.itertuples(index=False):
-      gid = int(r.game_id)
-      mb = mbets.get(gid)
-      if not mb or gid in have or pd.isna(r.score_h) or pd.isna(r.score_a):
-        continue
-      home_won = r.score_h > r.score_a
-      win = (mb["side"] == "home" and home_won) or (mb["side"] == "away" and not home_won)
-      bets.append({"date": r.start_at_utc, "gid": gid,
-                   "match": f"{r.home_team} — {r.away_team}", "score": score_label(r),
-                   "side": mb["side"], "odds": mb["odds"], "edge": float("nan"),
-                   "rec": f"{'П1' if mb['side'] == 'home' else 'П2'} за {mb['odds']:.2f} (вручную)",
-                   "win": bool(win), "profit": STAKE * (mb["odds"] - 1) if win else -STAKE})
-
   bets.sort(key=lambda b: b["date"], reverse=True)
   n = len(bets)
   profit = sum(b["profit"] for b in bets)
@@ -1048,20 +1032,6 @@ with tab_stats:
     st.info("Пока нет рассчитанных ставок. Результаты появятся после финиша матчей, по которым "
             "заранее зафиксированы прогноз и линия (край > 4.5 п.п., вероятность ≥ 45%).")
 
-  with st.expander("➕ Добавить ставку вручную (матч без сохранённого прогноза)"):
-    if not games.empty:
-      fin = games[games["state"] == "finished"].sort_values("start_at_utc", ascending=False)
-      labels = [f"{r.start_at_utc:%d.%m %H:%M} · {r.home_team} — {r.away_team} · {score_label(r)}"
-                for r in fin.head(60).itertuples(index=False)]
-      pick = st.selectbox("Матч", labels, index=None, placeholder="Выберите матч…", key="mb_pick")
-      side = st.radio("Сторона", ["П1", "П2"], horizontal=True, key="mb_side")
-      odds_in = st.number_input("Коэффициент", 1.01, 99.0, value=1.90, step=0.05, key="mb_odds")
-      if st.button("Добавить в статистику", key="mb_save") and pick:
-        gid = int(fin.head(60).iloc[labels.index(pick)]["game_id"])
-        save_manual_bet(gid, "home" if side == "П1" else "away", float(odds_in))
-        st.toast("Ставка добавлена")
-        st.rerun()
-
 with tab_live:
   st.caption("Интерактивный 2D-трекер: табло с PP, площадка, таймеры удалений, шайба по зонам и владение "
              "(хозяева — зелёный, гости — красный). Обновление ~10 с.")
@@ -1076,15 +1046,6 @@ with tab_live:
       with cols[i % 2]:
         components.html(tracker_html(m["tracker"]), height=470)
         st.markdown(goals_html(m), unsafe_allow_html=True)
-        with st.expander("▶ Официальная трансляция"):
-          obj = m.get("video")
-          if obj and (obj.get("iframe_code") or obj.get("iframe_url")):
-            embed_video(obj)
-          else:
-            st.markdown('<div class="note">Официальный эфир для этого матча недоступен.</div>',
-                        unsafe_allow_html=True)
-          st.markdown(f'<a class="vlink" href="https://www.khl.ru/games/{m["gid"]}/" target="_blank">'
-                      f'↗ Официальная страница матча</a>', unsafe_allow_html=True)
 
   (st.fragment(run_every=10)(live_body) if hasattr(st, "fragment") else live_body)()
 
@@ -1099,7 +1060,6 @@ with tab_match:
     auto_marks = {}
     for b in settled_bets(games, odds, ARCHIVE_EDGE, 0.0):
       auto_marks[b["gid"]] = "✅" if b["win"] else "❌"
-    marks = {**auto_marks, **{g: v for g, v in load_marks().items() if v}}
 
     ctl = st.columns([1.8, 1.6, 1.4, 1.4])
     m_team = ctl[0].selectbox("Команда", ["Все команды"] + teams, key="m_team")
@@ -1123,25 +1083,13 @@ with tab_match:
           "Дата": preview["start_at_utc"].dt.strftime("%d.%m.%Y %H:%M"),
           "Хозяева": preview["home_team"], "Гости": preview["away_team"],
           "Счёт": preview.apply(score_label, axis=1),
-          "": [marks.get(int(g), "") for g in preview["game_id"]],
+          "": [auto_marks.get(int(g), "") for g in preview["game_id"]],
       })
       msel = st.dataframe(list_df, use_container_width=True, hide_index=True, height=300,
                           on_select="rerun", selection_mode="single-row", key="m_table")
       st.markdown('<div class="note">Колонка без подписи: ✅ — матч закончился победой по рекомендации '
-                  'при крае 0.0, ❌ — иначе; пусто — прогноза/линии не было (можно проставить вручную ниже). '
+                  'при крае 0.0, ❌ — иначе; пусто — прогноза/линии не было. '
                   'В статистику ставок эти метки не попадают.</div>', unsafe_allow_html=True)
-
-      with st.expander("✍️ Проставить метку вручную"):
-        labels = [f"{preview.iloc[i]['start_at_utc']:%d.%m %H:%M} · "
-                  f"{preview.iloc[i]['home_team']} — {preview.iloc[i]['away_team']}"
-                  for i in range(len(preview))]
-        pick = st.selectbox("Матч", labels, index=None, placeholder="Выберите матч…", key="mark_pick")
-        choice = st.radio("Метка", ["Авто", "✅", "❌"], horizontal=True, key="mark_choice")
-        if st.button("Сохранить метку", key="mark_save") and pick:
-          gid = int(preview.iloc[labels.index(pick)]["game_id"])
-          save_mark(gid, None if choice == "Авто" else choice)
-          st.toast("Метка сохранена")
-          st.rerun()
 
       mrows = getattr(getattr(msel, "selection", None), "rows", []) or []
       if not mrows or mrows[0] >= len(preview):
