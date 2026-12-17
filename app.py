@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from value_engine import row_value  # noqa: E402
 from store import (load_manual, save_manual, load_marks, save_mark,  # noqa: E402
                    load_journal, save_journal, load_manual_bets, save_manual_bet)
+from liveball import liveball_rows, row_for  # noqa: E402
 
 PRED = ROOT / "data" / "features" / "next_predictions.csv"
 FEAT = ROOT / "data" / "features" / "matches.csv"
@@ -251,7 +252,6 @@ def clock_sec(obj):
 
 
 def current_game_sec(ev):
-  # Текущее игровое время: прямое поле события, вложенный объект, либо последнее событие ленты.
   sec = clock_sec(ev)
   if sec is None:
     for k in ("time", "game_time", "clock", "timer", "state"):
@@ -277,7 +277,7 @@ def current_game_sec(ev):
   return sec
 
 
-def period_label(ev):
+def period_label(ev, lb=None):
   label = None
   p = ev.get("period")
   if isinstance(p, (int, float)):
@@ -306,15 +306,25 @@ def period_label(ev):
         label = "перерыв"
       elif "начало игры" in t and label is None:
         label = "скоро начало"
+  if lb and lb.get("status"):
+    s = lb["status"].lower()
+    if "перерыв" in s:
+      label = "перерыв"
+    elif "овертайм" in s or "от" == s:
+      label = "овертайм"
+    elif "буллит" in s:
+      label = "буллиты"
   label = label or "—"
-  if "период" in label or label in ("овертайм", "буллиты"):
+  minute = lb.get("minute") if lb else None
+  if minute is None and ("период" in label or label in ("овертайм", "буллиты")):
     sec = current_game_sec(ev)
     if sec is not None:
       per = ev.get("period")
       per = int(per) if isinstance(per, (int, float)) and 1 <= int(per) <= 5 else min(5, sec // 1200 + 1)
       within = sec - (per - 1) * 1200 if per <= 3 else sec - 3600
-      within = max(0, within)
-      label += f", {within // 60 + 1}'"
+      minute = max(0, within) // 60 + 1
+  if minute is not None and ("период" in label or label in ("овертайм", "буллиты")):
+    label += f", {minute}'"
   return label
 
 
@@ -467,6 +477,7 @@ def poll_live():
     g["start_at_utc"] = pd.to_datetime(g["start_at_utc"], utc=True)
     win = g[(g["start_at_utc"] >= now - timedelta(hours=4)) &
             (g["start_at_utc"] <= now + timedelta(minutes=30))]
+    lb_rows = liveball_rows()
     matches = []
     for r in win.itertuples(index=False):
       ev = fetch_event(int(r.game_id))
@@ -479,16 +490,20 @@ def poll_live():
         continue
       ta, tb = ev.get("team_a") or {}, ev.get("team_b") or {}
       home, away = ta.get("name", "?"), tb.get("name", "?")
+      lb = row_for(home, away, lb_rows)
       goals, ps = build_goals(ev, home, away)
       if not ps:
         raw_ps = ev.get("period_scores") or ev.get("scores_by_period") or []
         ps = [f"{x.get('home', x.get('a', 0))}:{x.get('away', x.get('b', 0))}"
               if isinstance(x, dict) else str(x) for x in raw_ps]
+      score = ev.get("sscore") or ev.get("score") or "—"
+      if lb and lb.get("score_h") is not None:
+        score = f"{lb['score_h']}:{lb['score_a']}"
       matches.append({
           "home": home, "away": away,
           "home_logo": logo_url(ta), "away_logo": logo_url(tb),
-          "score": ev.get("sscore") or ev.get("score") or "—",
-          "period_label": period_label(ev),
+          "score": score,
+          "period_label": period_label(ev, lb),
           "period_scores": ps,
           "goals": goals,
       })
@@ -842,7 +857,8 @@ with tab_stats:
         st.rerun()
 
 with tab_live:
-  st.caption("Идущие матчи: табло, период с текущей минутой и авторы голов. Обновление каждые ~10 с.")
+  st.caption("Идущие матчи: табло, период с текущей минутой и авторы голов. Обновление каждые ~10 с. "
+             "Минута/статус дополнительно сверяются с публичным табло liveball.sx.")
 
   def live_body():
     ms = poll_live().get("matches", [])
