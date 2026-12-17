@@ -25,16 +25,16 @@
     }
   ],
   "games_total": 2278,
-  "games_finished": 1914,
+  "games_finished": 1919,
   "games_with_details": 1919,
   "rows": {
-    "goals": 10393,
-    "penalties": 13289,
+    "goals": 10409,
+    "penalties": 13307,
     "team_game_stats": 3838,
     "player_game_stats": 82726,
-    "play_by_play": 88258
+    "play_by_play": 88374
   },
-  "generated_at_utc": "2026-12-17T16:54:13.617491+00:00",
+  "generated_at_utc": "2026-12-17T21:03:41.730764+00:00",
   "notes": [
     "Ситуация гола (EV/PP/SH/EN/SO) определяется эвристикой по status/status_abbr; сырые значения сохранены в goals.csv.",
     "Буллиты (SO) не включены в индивидуальную статистику игроков и в goals_no_so команд.",
