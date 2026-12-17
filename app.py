@@ -1,4 +1,4 @@
-# app.py — витрина KHL Predictor: value-доска, статистика ставок, live, архив матчей
+# app.py — витрина KHL Predictor: value-доска, статистика ставок, live 2D-трекер, архив матчей
 # запуск локально: streamlit run app.py ; деплой: Streamlit Community Cloud (см. README.md)
 import html as html_lib
 import json
@@ -39,6 +39,15 @@ STAKE = 10.0
 EDGE_MIN = 4.5
 PROB_MIN = 45.0
 ARCHIVE_EDGE = 0.0
+
+TEAM_COLORS = {
+    "Сибирь": "#0b57d0", "Амур": "#f97316", "СКА": "#d0021b", "ЦСКА": "#c8102e",
+    "Авангард": "#e11d48", "Барыс": "#0ea5e9", "Трактор": "#f59e0b", "Локомотив": "#2563eb",
+    "Металлург Мг": "#3b82f6", "Динамо М": "#0b57d0", "Динамо Мн": "#dc2626", "Спартак": "#c8102e",
+    "Торпедо": "#2563eb", "Автомобилист": "#eab308", "Нефтехимик": "#0ea5e9", "Ак Барс": "#16a34a",
+    "Салават Юлаев": "#16a34a", "Северсталь": "#94a3b8", "Лада": "#3b82f6", "Сочи": "#0ea5e9",
+    "ХК Сочи": "#0ea5e9", "Драконы": "#dc2626", "Адмирал": "#1e40af", "Югра": "#16a34a",
+}
 
 st.set_page_config(page_title="KHL Predictor · value-доска", layout="wide", page_icon="🏒")
 
@@ -108,27 +117,8 @@ div[data-testid="stDataFrame"], div[data-testid="stDataEditor"]{
   transform:translateY(-1px); box-shadow:0 6px 18px rgba(34,211,238,.25); border-color:var(--cyan)}
 h1{background:linear-gradient(90deg,var(--cyan),var(--blue) 45%,var(--magenta));
   -webkit-background-clip:text; background-clip:text; color:transparent; font-weight:900}
-.sb{background:linear-gradient(180deg,#ffffff,#eaf1fa); border:1px solid #c9d8ea; border-radius:12px;
-  padding:10px 12px 8px; margin-bottom:10px; box-shadow:0 12px 28px rgba(0,0,0,.40);
-  animation:rise .4s ease both; position:relative; overflow:hidden}
-.sb::before,.sb::after{content:""; position:absolute; top:34px; bottom:34px; width:6px; background:#0b57d0}
-.sb::before{left:0} .sb::after{right:0}
-.sb .per{text-align:center; color:#0b1e30; font-weight:800; font-size:.82rem; letter-spacing:.08em;
-  text-transform:uppercase; padding-bottom:6px; border-bottom:3px solid #d7e3f0; margin-bottom:8px}
-.sb .per .min{color:#0b57d0; font-weight:900}
-.sb .row{display:flex; align-items:center; justify-content:space-between; gap:8px}
-.sb .team{flex:1; display:flex; flex-direction:column; align-items:center; gap:4px; min-width:0}
-.sb .logo{width:56px; height:56px; border-radius:10px; background:#fff; border:3px solid #0b57d0;
-  display:flex; align-items:center; justify-content:center; overflow:hidden; position:relative; flex:none}
-.sb .logo img{width:100%; height:100%; object-fit:contain; position:relative; z-index:1; background:#fff}
-.sb .mono{position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
-  font-weight:900; color:#0b57d0; font-size:1.05rem; letter-spacing:.02em}
-.sb .tname{font-size:.72rem; color:#33506b; font-weight:700; text-align:center; line-height:1.15}
-.sb .score{font-size:2.1rem; font-weight:900; color:#0b1e30; letter-spacing:.06em; white-space:nowrap}
-.sb .ps{text-align:center; color:#7d94ab; font-size:.78rem; margin-top:6px; border-top:3px solid #d7e3f0;
-  padding-top:5px; letter-spacing:.16em; font-weight:700}
 .gl{border:1px solid var(--line); border-radius:12px; background:rgba(11,30,48,.65);
-  padding:6px 10px; margin-bottom:16px}
+  padding:6px 10px; margin-bottom:10px}
 .gl .r{display:flex; align-items:baseline; gap:8px; padding:5px 2px; font-size:.85rem;
   border-top:1px solid rgba(29,58,82,.5)}
 .gl .r:first-child{border-top:0}
@@ -222,6 +212,13 @@ def monogram(name):
   return "".join(w[0] for w in parts[:2]).upper() or "?"
 
 
+def team_color(name):
+  if name in TEAM_COLORS:
+    return TEAM_COLORS[name]
+  h = sum(ord(c) for c in str(name))
+  return ["#22d3ee", "#e879f9", "#f59e0b", "#22c55e", "#60a5fa", "#a3e635"][h % 6]
+
+
 def parse_clock(ts):
   if isinstance(ts, str) and ":" in ts:
     mm, ss = ts.split(":")[:2]
@@ -310,7 +307,7 @@ def period_label(ev, lb=None):
     s = lb["status"].lower()
     if "перерыв" in s:
       label = "перерыв"
-    elif "овертайм" in s or "от" == s:
+    elif "овертайм" in s:
       label = "овертайм"
     elif "буллит" in s:
       label = "буллиты"
@@ -375,26 +372,214 @@ def build_goals(ev, home, away):
   return goals, ps
 
 
-def scoreboard_html(m):
-  ps = m.get("period_scores") or []
-  ps_html = f'<div class="ps">{" &nbsp; ".join(esc(x) for x in ps)}</div>' if ps else ""
-
-  def side(name, logo):
-    img = f'<img src="{esc(logo)}" onerror="this.style.display=\'none\'" alt="">' if logo else ""
-    return (f'<div class="team"><div class="logo"><span class="mono">{esc(monogram(name))}</span>{img}</div>'
-            f'<div class="tname">{esc(name)}</div></div>')
-
-  score = str(m.get("score") or "—").replace(":", " — ")
-  per = str(m.get("period_label") or "—")
-  if "," in per:
-    base, minute = per.split(",", 1)
-    per_html = f'{esc(base)},<span class="min">{esc(minute)}</span>'
+def tracker_payload(ev, home, away, ta, tb, lb):
+  clock = current_game_sec(ev) or 0
+  label = period_label(ev, lb)
+  sc = str(ev.get("sscore") or ev.get("score") or "0:0")
+  sh, sa = 0, 0
+  if ":" in sc:
+    try:
+      sh, sa = (int(x) for x in sc.split(":")[:2])
+    except ValueError:
+      pass
+  if lb and lb.get("score_h") is not None:
+    sh, sa = lb["score_h"], lb["score_a"]
+  # удаления и таймеры
+  pens = []
+  for v in (ev.get("violations") or []):
+    start = clock_sec(v)
+    mins = v.get("minutes") or v.get("duration_minutes") or v.get("duration") or 2
+    try:
+      total = int(mins) * 60
+    except (TypeError, ValueError):
+      total = 120
+    if start is None:
+      continue
+    remain = total - (clock - start)
+    if remain <= 0:
+      continue
+    vt = v.get("team") or {}
+    tname = vt.get("name") if isinstance(vt, dict) else None
+    side = "home" if tname == home else ("away" if tname == away else None)
+    if side is None:
+      tid = v.get("team_id")
+      side = "home" if tid == ta.get("id") else ("away" if tid == tb.get("id") else "home")
+    pens.append({"side": side, "name": (v.get("violator") or {}).get("name") or "",
+                 "remain": remain, "total": total})
+  pp_home = sum(1 for p in pens if p["side"] == "away") > sum(1 for p in pens if p["side"] == "home")
+  pp_away = sum(1 for p in pens if p["side"] == "home") > sum(1 for p in pens if p["side"] == "away")
+  # зональные события для шайбы и владения
+  events, weight = [], {"home": 0, "away": 0}
+  for e in (ev.get("text_events") or []):
+    t = clock_sec(e)
+    if t is None:
+      continue
+    txt = str(e.get("text") or "")
+    low = txt.lower()
+    prefix = txt.split(":")[0].strip()
+    side = "home" if (home in prefix or prefix in home) else ("away" if (away in prefix or prefix in away) else None)
+    if low.startswith("гол") or "забивает" in low:
+      kind, zone = "goal", (side or "home")
+      weight[zone] += 3
+    elif "бросок" in low or "сейв" in low or "вратар" in low:
+      kind, zone = "shot", (side or "neutral")
+      if side:
+        weight[side] += 2
+    elif "вбрасывание" in low:
+      kind, zone = "faceoff", "neutral"
+    elif "атака" in low or "зона" in low:
+      kind, zone = "attack", (side or "neutral")
+      if side:
+        weight[side] += 1
+    else:
+      continue
+    events.append({"t": t, "zone": zone, "kind": kind, "side": side or "neutral"})
+  events.sort(key=lambda x: x["t"])
+  tot = weight["home"] + weight["away"]
+  poss_h = round(100 * weight["home"] / tot) if tot else 50
+  # центральный статус
+  if "перерыв" in label:
+    p = ev.get("period")
+    cur = int(p) // 10 if isinstance(p, (int, float)) and int(p) >= 10 else 1
+    status = f"До начала {cur + 1}-го периода"
   else:
-    per_html = esc(per)
-  return (f'<div class="sb"><div class="per">{per_html}</div>'
-          f'<div class="row">{side(m["home"], m.get("home_logo"))}'
-          f'<div class="score">{esc(score)}</div>'
-          f'{side(m["away"], m.get("away_logo"))}</div>{ps_html}</div>')
+    status = label
+  return {
+      "home": home, "away": away,
+      "home_color": team_color(home), "away_color": team_color(away),
+      "score_h": sh, "score_a": sa,
+      "pp_home": pp_home, "pp_away": pp_away,
+      "clock_sec": clock, "clock_label": label, "status_center": status,
+      "penalties": pens, "events": events,
+      "poss_h": poss_h, "poss_a": 100 - poss_h,
+  }
+
+
+def tracker_html(p):
+  pp_h = '<span class="pp">PP</span>' if p["pp_home"] else ""
+  pp_a = '<span class="pp">PP</span>' if p["pp_away"] else ""
+  data = json.dumps(p, ensure_ascii=False)
+  return f"""<!doctype html><html><head><meta charset="utf-8"><style>
+*{{box-sizing:border-box;margin:0}}
+body{{background:linear-gradient(180deg,#081827,#06121f);color:#e2e8f0;
+  font:14px/1.4 system-ui,'Segoe UI',Roboto,sans-serif;padding:10px}}
+.sb{{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  background:linear-gradient(160deg,#10293d,#0b1e30);border:1px solid #1d3a52;border-radius:12px;
+  padding:10px 14px;margin-bottom:10px}}
+.team{{display:flex;align-items:center;gap:8px;font-weight:800;font-size:15px}}
+.dot{{width:14px;height:14px;border-radius:4px;box-shadow:0 0 12px currentColor;flex:none}}
+.pp{{font-size:11px;font-weight:800;color:#06121f;background:#f59e0b;border-radius:6px;padding:2px 6px;
+  animation:blink 1.2s ease-in-out infinite}}
+@keyframes blink{{50%{{opacity:.55}}}}
+.mid{{text-align:center}}
+.score{{font-size:30px;font-weight:900;letter-spacing:.06em}}
+.clock{{color:#22d3ee;font-weight:700;font-family:ui-monospace,Menlo,monospace;font-size:13px}}
+.rinkwrap{{position:relative;border:1px solid #1d3a52;border-radius:14px;overflow:hidden;
+  background:radial-gradient(600px 300px at 50% 40%,rgba(34,211,238,.10),transparent 70%),#0b1e30}}
+svg{{display:block;width:100%;height:auto}}
+.status{{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;
+  font-weight:800;font-size:16px;text-shadow:0 2px 14px #000;pointer-events:none;letter-spacing:.04em}}
+.pens{{position:absolute;top:8px;right:8px;display:flex;flex-direction:column;gap:6px;align-items:flex-end}}
+.pen{{background:linear-gradient(160deg,#ef4444,#b91c1c);color:#fff;border-radius:8px;padding:4px 9px;
+  font:700 12px ui-monospace,Menlo,monospace;box-shadow:0 6px 16px rgba(239,68,68,.4);
+  display:flex;gap:7px;align-items:center;animation:rise .3s ease both}}
+@keyframes rise{{from{{opacity:0;transform:translateY(-6px)}}to{{opacity:1;transform:none}}}}
+.pen .who{{font:600 10px system-ui;opacity:.9;max-width:90px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.zones{{position:absolute;left:8px;bottom:8px;display:flex;gap:6px}}
+.zone{{font-size:11px;font-weight:700;color:#8fa8bd;border:1px solid #1d3a52;border-radius:999px;
+  padding:3px 9px;background:rgba(6,18,31,.65);transition:all .25s}}
+.zone.on{{color:#06121f;background:#22d3ee;border-color:#22d3ee;box-shadow:0 0 14px rgba(34,211,238,.5)}}
+.poss{{margin-top:10px}}
+.possbar{{display:flex;height:10px;border-radius:999px;overflow:hidden;border:1px solid #1d3a52}}
+.possbar div{{transition:width .6s ease}}
+.posslabel{{display:flex;justify-content:space-between;font-size:12px;color:#8fa8bd;margin-top:4px}}
+</style></head><body>
+<div class="sb">
+  <div class="team"><span class="dot" style="background:{p['home_color']};color:{p['home_color']}"></span>{esc(p['home'])} {pp_h}</div>
+  <div class="mid"><div class="score">{p['score_h']} : {p['score_a']}</div><div class="clock">{esc(p['clock_label'])}</div></div>
+  <div class="team">{pp_a} {esc(p['away'])}<span class="dot" style="background:{p['away_color']};color:{p['away_color']}"></span></div>
+</div>
+<div class="rinkwrap">
+  <svg viewBox="0 0 600 300" aria-label="rink">
+    <rect x="10" y="10" width="580" height="280" rx="70" fill="rgba(226,232,240,.03)" stroke="rgba(226,232,240,.20)" stroke-width="2"/>
+    <line x1="300" y1="10" x2="300" y2="290" stroke="rgba(239,68,68,.40)" stroke-width="2"/>
+    <line x1="200" y1="10" x2="200" y2="290" stroke="rgba(96,165,250,.40)" stroke-width="2"/>
+    <line x1="400" y1="10" x2="400" y2="290" stroke="rgba(96,165,250,.40)" stroke-width="2"/>
+    <line x1="45" y1="30" x2="45" y2="270" stroke="rgba(239,68,68,.30)" stroke-width="1.5"/>
+    <line x1="555" y1="30" x2="555" y2="270" stroke="rgba(239,68,68,.30)" stroke-width="1.5"/>
+    <circle cx="300" cy="150" r="40" fill="none" stroke="rgba(96,165,250,.30)" stroke-width="1.5"/>
+    <circle cx="300" cy="150" r="3" fill="rgba(96,165,250,.5)"/>
+    <circle cx="110" cy="80" r="34" fill="none" stroke="rgba(239,68,68,.28)" stroke-width="1.5"/>
+    <circle cx="110" cy="220" r="34" fill="none" stroke="rgba(239,68,68,.28)" stroke-width="1.5"/>
+    <circle cx="490" cy="80" r="34" fill="none" stroke="rgba(239,68,68,.28)" stroke-width="1.5"/>
+    <circle cx="490" cy="220" r="34" fill="none" stroke="rgba(239,68,68,.28)" stroke-width="1.5"/>
+    <circle cx="110" cy="80" r="3" fill="rgba(239,68,68,.5)"/><circle cx="110" cy="220" r="3" fill="rgba(239,68,68,.5)"/>
+    <circle cx="490" cy="80" r="3" fill="rgba(239,68,68,.5)"/><circle cx="490" cy="220" r="3" fill="rgba(239,68,68,.5)"/>
+    <path d="M45 130 q22 20 0 40" fill="rgba(96,165,250,.12)" stroke="rgba(96,165,250,.35)" stroke-width="1.5"/>
+    <path d="M555 130 q-22 20 0 40" fill="rgba(96,165,250,.12)" stroke="rgba(96,165,250,.35)" stroke-width="1.5"/>
+    <rect x="38" y="138" width="7" height="24" fill="none" stroke="rgba(239,68,68,.5)" stroke-width="1.5"/>
+    <rect x="555" y="138" width="7" height="24" fill="none" stroke="rgba(239,68,68,.5)" stroke-width="1.5"/>
+    <polyline id="trail" fill="none" stroke="rgba(34,211,238,.45)" stroke-width="2" stroke-linecap="round"/>
+    <circle id="puck" r="6" fill="#0b1e30" stroke="#e2e8f0" stroke-width="2"/>
+    <circle id="puckglow" r="11" fill="none" stroke="rgba(34,211,238,.35)" stroke-width="1.5"/>
+  </svg>
+  <div class="status">{esc(p['status_center'])}</div>
+  <div class="pens" id="pens"></div>
+  <div class="zones">
+    <span class="zone" id="z-home">Атака {esc(p['home'])}</span>
+    <span class="zone" id="z-neutral">Нейтральная</span>
+    <span class="zone" id="z-away">Атака {esc(p['away'])}</span>
+  </div>
+</div>
+<div class="poss">
+  <div class="possbar"><div style="background:{p['home_color']};width:{p['poss_h']}%"></div><div style="background:{p['away_color']};width:{p['poss_a']}%"></div></div>
+  <div class="posslabel"><span>{esc(p['home'])} {p['poss_h']}%</span><span>владение шайбой</span><span>{esc(p['away'])} {p['poss_a']}%</span></div>
+</div>
+<script>
+const D = {data};
+const ANCH = {{home:[490,150], away:[110,150], neutral:[300,150]}};
+const puck = document.getElementById('puck'), glow = document.getElementById('puckglow'),
+      trail = document.getElementById('trail'), pensEl = document.getElementById('pens');
+const zEls = {{home:document.getElementById('z-home'), away:document.getElementById('z-away'), neutral:document.getElementById('z-neutral')}};
+let pos = [300,150], trailPts = [], last = performance.now(), startWall = last;
+let pens = D.penalties.map(p => ({{...p}}));
+function fmt(s){{ s=Math.max(0,Math.round(s)); return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }}
+function renderPens(){{
+  pensEl.innerHTML = pens.filter(p=>p.remain>0).map(p =>
+    `<div class="pen"><span class="who">${{p.side==='home'?D.home:D.away}} ${{p.name?('· '+p.name):''}}</span><span>${{fmt(p.remain)}}</span></div>`).join('');
+}}
+function target(now){{
+  const clock = D.clock_sec + (now - startWall)/1000;
+  let zone = 'neutral';
+  for (const e of D.events){{ if (e.t <= clock) zone = e.zone; else break; }}
+  return {{zone, clock}};
+}}
+function frame(now){{
+  const dt = Math.min(0.1,(now-last)/1000); last = now;
+  pens.forEach(p=>p.remain-=dt); renderPens();
+  const {{zone}} = target(now);
+  const a = ANCH[zone] || ANCH.neutral;
+  const jx = Math.sin(now/300)*14, jy = Math.cos(now/420)*22;
+  pos[0] += (a[0]+jx-pos[0])*0.05; pos[1] += (a[1]+jy-pos[1])*0.05;
+  puck.setAttribute('cx',pos[0]); puck.setAttribute('cy',pos[1]);
+  glow.setAttribute('cx',pos[0]); glow.setAttribute('cy',pos[1]);
+  trailPts.push(pos.slice()); if (trailPts.length>26) trailPts.shift();
+  trail.setAttribute('points', trailPts.map(p=>p.join(',')).join(' '));
+  for (const k in zEls) zEls[k].classList.toggle('on', k===zone);
+  requestAnimationFrame(frame);
+}}
+renderPens(); requestAnimationFrame(frame);
+</script></body></html>"""
+
+
+def live_video_obj(ev):
+  if ev.get("iframe_code") or ev.get("iframe_url"):
+    return ev
+  for k in ("video", "live", "broadcast", "translation", "stream"):
+    v = ev.get(k)
+    if isinstance(v, dict) and (v.get("iframe_code") or v.get("iframe_url")):
+      return v
+  return None
 
 
 def goals_html(m):
@@ -492,20 +677,11 @@ def poll_live():
       home, away = ta.get("name", "?"), tb.get("name", "?")
       lb = row_for(home, away, lb_rows)
       goals, ps = build_goals(ev, home, away)
-      if not ps:
-        raw_ps = ev.get("period_scores") or ev.get("scores_by_period") or []
-        ps = [f"{x.get('home', x.get('a', 0))}:{x.get('away', x.get('b', 0))}"
-              if isinstance(x, dict) else str(x) for x in raw_ps]
-      score = ev.get("sscore") or ev.get("score") or "—"
-      if lb and lb.get("score_h") is not None:
-        score = f"{lb['score_h']}:{lb['score_a']}"
+      payload = tracker_payload(ev, home, away, ta, tb, lb)
       matches.append({
-          "home": home, "away": away,
-          "home_logo": logo_url(ta), "away_logo": logo_url(tb),
-          "score": score,
-          "period_label": period_label(ev, lb),
-          "period_scores": ps,
-          "goals": goals,
+          "gid": int(r.game_id), "home": home, "away": away,
+          "goals": goals, "period_scores": ps,
+          "video": live_video_obj(ev), "tracker": payload,
       })
     return {"matches": matches}
   except Exception:
@@ -857,8 +1033,8 @@ with tab_stats:
         st.rerun()
 
 with tab_live:
-  st.caption("Идущие матчи: табло, период с текущей минутой и авторы голов. Обновление каждые ~10 с. "
-             "Минута/статус дополнительно сверяются с публичным табло liveball.sx.")
+  st.caption("Интерактивный 2D-трекер: табло с PP, площадка, таймеры удалений, шайба по зонам и владение. "
+             "Обновление ~10 с.")
 
   def live_body():
     ms = poll_live().get("matches", [])
@@ -868,8 +1044,17 @@ with tab_live:
     cols = st.columns(2)
     for i, m in enumerate(ms):
       with cols[i % 2]:
-        st.markdown(scoreboard_html(m), unsafe_allow_html=True)
+        components.html(tracker_html(m["tracker"]), height=470)
         st.markdown(goals_html(m), unsafe_allow_html=True)
+        with st.expander("▶ Официальная трансляция"):
+          obj = m.get("video")
+          if obj and (obj.get("iframe_code") or obj.get("iframe_url")):
+            embed_video(obj)
+          else:
+            st.markdown('<div class="note">Официальный эфир для этого матча недоступен.</div>',
+                        unsafe_allow_html=True)
+          st.markdown(f'<a class="vlink" href="https://www.khl.ru/games/{m["gid"]}/" target="_blank">'
+                      f'↗ Официальная страница матча</a>', unsafe_allow_html=True)
 
   (st.fragment(run_every=10)(live_body) if hasattr(st, "fragment") else live_body)()
 
