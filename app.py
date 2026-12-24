@@ -525,7 +525,7 @@ def build_goals(ev, home, away):
     else:
       name, tid = (str(author) if author else None), event.get("team_id")
     if not name or name == "?":
-      m = re.search(r"\d+\s*:\s*\d+\.\s*(?:№?\d+[.]\s*)?([^.(]+)", txt)
+      m = re.search(r"\d+\s*:\s*\d+.\s*(?:№?\d+[.]\s*)?([^.(]+)", txt)
       if m:
         name = m.group(1).strip(" .")
     try:
@@ -1096,9 +1096,6 @@ def pp_prob_sources():
     if len(dn):
       p = art["model"].predict_proba(dn[art["cols"]].fillna(0))[:, 1]
       for gid, ph in zip(dn["game_id"], p):
-        # Не перезаписываем предматчевую вероятность из PRED: на доске
-        # коэффициент вводился именно для стороны, выбранной этой вероятностью.
-        # Модель используется только как резерв, если предматчевого прогноза нет.
         src.setdefault(int(gid), float(ph))
   return src
 
@@ -1136,8 +1133,7 @@ def pp_goals_map():
 
 @st.cache_data(ttl=300, show_spinner=False)
 def pp_goals_live(gid):
-  """Запасной источник счёта по большинству: карточка матча в API,
-  пока team_game_stats.csv ещё не обновился ботом."""
+  """Запасной источник счёта по большинству: карточка матча в API."""
   ev = fetch_event(gid)
   if not ev:
     return None
@@ -1159,18 +1155,13 @@ def pp_goals_live(gid):
 
 
 def pp_score_for(gid, scores):
-  """Счёт голов в большинстве: CSV -> API -> условный 0:0, если данных нет."""
+  """Счёт голов в большинстве: CSV -> API -> 0:0, если данных нет (ничья = проигрыш)."""
   sc = scores.get(gid)
   if sc is not None:
     return sc
-
   sc = pp_goals_live(gid)
   if sc is not None:
     return sc
-
-  # Матч остаётся в статистике при отсутствии PP-данных.
-  # 0:0 считается ничьей по голам в большинстве, а согласно правилам
-  # settled_pp_bets() ничья трактуется как проигрыш ставки.
   return (0, 0)
 
 
@@ -1228,37 +1219,45 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
 
 
 def settled_pp_bets(games_eff):
-  """Голы в большинстве: фаворит модели при уверенности >= PP_PROB_MIN.
-  Считаются все сыгранные матчи, где введён коэффициент (фильтра по дате нет —
-  ретро-шум исключён самим требованием коэффициента).
-  Счёт по большинству: team_game_stats.csv, а если его там ещё нет — карточка API.
-  Ничья по голам в большинстве считается проигрышем."""
-  probs = pp_prob_sources()
+  """Голы в большинстве: сторона и вероятность ЗАФИКСИрованы в момент ввода коэффициента.
+  Показываем ВСЕ завершённые матчи, где есть коэффициент; счёт большинства —
+  team_game_stats.csv, затем карточка API, затем 0:0 (ничья = проигрыш)."""
   scores = pp_goals_map()
   man = load_manual()
+  probs = pp_prob_sources()
   out = []
   fin = games_eff[games_eff["state"] == "finished"]
   for r in fin.itertuples(index=False):
     gid = int(r.game_id)
-    p = probs.get(gid)
-    if p is None:
-      continue
-    side = "home" if p >= 0.5 else "away"
-    ps = p if side == "home" else 1.0 - p
-    if ps < PP_PROB_MIN:
-      continue
     m = man.get(gid, {})
-    odds_val = m.get("pp_home") if side == "home" else m.get("pp_away")
-    if not (isinstance(odds_val, (int, float)) and pd.notna(odds_val) and odds_val > 1):
+    side = m.get("pp_side")
+    odds_val = None
+    if side in ("home", "away"):
+      odds_val = m.get("pp_home") if side == "home" else m.get("pp_away")
+    else:
+      # Наследие: стороны не зафиксированы — восстанавливаем по введённому коэффициенту.
+      h_odds, a_odds = m.get("pp_home"), m.get("pp_away")
+      if isinstance(h_odds, (int, float)) and h_odds > 1 and not (isinstance(a_odds, (int, float)) and a_odds > 1):
+        side, odds_val = "home", h_odds
+      elif isinstance(a_odds, (int, float)) and a_odds > 1 and not (isinstance(h_odds, (int, float)) and h_odds > 1):
+        side, odds_val = "away", a_odds
+      elif isinstance(h_odds, (int, float)) and h_odds > 1 and isinstance(a_odds, (int, float)) and a_odds > 1:
+        p = probs.get(gid)
+        side = "home" if (p is not None and p >= 0.5) else "away"
+        odds_val = h_odds if side == "home" else a_odds
+    if side not in ("home", "away") or not (isinstance(odds_val, (int, float)) and pd.notna(odds_val) and odds_val > 1):
       continue
-    sc = pp_score_for(gid, scores)
-    if sc is None:
-      continue
-    h, a = sc
+    ps = m.get("pp_prob")
+    if ps is None:
+      p = probs.get(gid)
+      if p is not None:
+        ps = float(p) if side == "home" else 1.0 - float(p)
+    h, a = pp_score_for(gid, scores)
     win = (h > a) if side == "home" else (a > h)
+    edge = (ps - 1.0 / odds_val) * 100 if ps is not None else None
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": f"{h}:{a}",
-                "side": side, "odds": float(odds_val), "edge": (ps - 1.0 / odds_val) * 100,
+                "side": side, "odds": float(odds_val), "edge": edge,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
                 "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
   return out
@@ -1356,7 +1355,7 @@ with tab_board:
   view = board[(board["state"] != "finished") & (starts > pd.Timestamp.now(tz="UTC"))]
   view = view.sort_values("date").reset_index(drop=True)
 
-  disp_rows, gids, snapshots, pp_sides = [], [], [], []
+  disp_rows, gids, snapshots, pp_sides, pp_probs = [], [], [], [], []
   date_src = view["start_at_utc"] if "start_at_utc" in view.columns else pd.to_datetime(view["date"])
   dates = pd.to_datetime(date_src).dt.strftime("%d.%m %H:%M").tolist()
   for i, r in enumerate(view.itertuples(index=False)):
@@ -1401,10 +1400,11 @@ with tab_board:
         pp_text += " · пропуск"
       pp_odds = man.get("pp_home") if pp_side == "home" else man.get("pp_away")
     else:
-      pp_side, pp_text, pp_odds = None, "—", None
+      pp_side, pp_prob, pp_text, pp_odds = None, None, "—", None
 
     gids.append(gid)
     pp_sides.append(pp_side)
+    pp_probs.append(pp_prob)
     disp_rows.append({
         "Дата": dates[i],
         "Хозяева": ("🟢 " + r.home_team_name) if side == "home" else r.home_team_name,
@@ -1437,7 +1437,8 @@ with tab_board:
               help=f"Фаворит модели и его вероятность. Ставим только при уверенности ≥ {PP_PROB_MIN:.0%}"),
           "Коэффициент": st.column_config.NumberColumn(
               "Коэффициент", format="%.2f", step=0.05, min_value=1.0, max_value=99.0,
-              help="Коэффициент БК на выбранную сторону (голы в большинстве)"),
+              help="Коэффициент БК на сторону из колонки «Голы в большинстве»; "
+                   "сторона и вероятность фиксируются в момент ввода"),
       })
 
   changed = False
@@ -1454,18 +1455,27 @@ with tab_board:
     new_v = None if pd.isna(new) else float(new)
     if old_v != new_v and pp_sides[i]:
       field = "pp_home" if pp_sides[i] == "home" else "pp_away"
-      upd[field] = new_v if (new_v is not None and new_v > 1) else None
+      if new_v is not None and new_v > 1:
+        upd[field] = new_v
+        # Фиксируем сторону и вероятность ставки вместе с коэффициентом:
+        # история не должна зависеть от будущих обновлений модели.
+        upd["pp_side"] = pp_sides[i]
+        upd["pp_prob"] = pp_probs[i]
+      else:
+        upd[field] = None
+        upd["pp_side"] = None
+        upd["pp_prob"] = None
     if upd:
       save_manual(gids[i], {**manual.get(gids[i], {}), **upd})
       changed = True
   if changed:
-    st.toast("Коэффициенты сохранены — край и рекомендация пересчитаны")
+    st.toast("Коэффициенты сохранены — сторона и вероятность ставки зафиксированы")
     st.rerun()
 
   st.markdown('<div class="note">Край п.п. и фильтр относятся только к победам. '
-              f'«Голы в большинстве» — фаворит модели; в статистику идут только матчи с уверенностью '
-              f'≥ {PP_PROB_MIN:.0%} (помеченные «пропуск» не ставим). В «Коэффициент» впиши кэф БК '
-              'именно на эту сторону. Ручные коэффициенты общие для всех пользователей. '
+              f'«Голы в большинстве» — фаворит модели; в статистику идут матчи с уверенностью '
+              f'≥ {PP_PROB_MIN:.0%} (помеченные «пропуск» не ставим). Введённый коэффициент привязывается '
+              'к стороне и вероятности на момент ввода и больше не пересчитывается. '
               'Матч пропадает с доски в момент старта; прогноз и линия фиксируются в журнале.</div>',
               unsafe_allow_html=True)
 
@@ -1482,10 +1492,10 @@ with tab_stats:
     cols, score_head, export_name = BET_COLS, "Счёт", "khl_bets.csv"
   else:
     st.markdown(
-        f'<div class="note">Голы в большинстве: ставка {STAKE:.0f} ₽ на фаворита модели '
-        f'при уверенности <b>≥ {PP_PROB_MIN:.0%}</b>. Учитываются все сыгранные матчи, где введён '
-        f'коэффициент БК (фильтра по дате нет). Счёт по большинству берётся из статистики команд, '
-        f'а пока она не обновилась — из карточки матча. '
+        f'<div class="note">Голы в большинстве: показываются <b>все завершённые матчи с введённым '
+        f'коэффициентом</b>. Сторона и вероятность ставки взяты из фиксации на момент ввода коэффициента '
+        f'(порог уверенности {PP_PROB_MIN:.0%} применяется только при вводе). '
+        f'Счёт по большинству: статистика команд → карточка API → 0:0. '
         f'<b>Ничья по голам в большинстве = проигрыш.</b></div>',
         unsafe_allow_html=True)
     st.markdown(
@@ -1559,9 +1569,9 @@ with tab_stats:
       st.info("Пока нет рассчитанных ставок. Результаты появятся после финиша матчей, по которым "
               "заранее зафиксированы прогноз и линия (край > 4.5 п.п., вероятность ≥ 45%).")
     else:
-      st.info("Пока нет завершённых матчей с уверенностью ≥ 60% и введённым коэффициентом. "
-              "Впиши кэф в колонку «Коэффициент» на value-доске до старта (строки с пометкой "
-              "«пропуск» не ставим) — после финиша матч появится здесь со счётом по большинству.")
+      st.info("Пока нет завершённых матчей с введённым коэффициентом. Впиши кэф в колонку "
+              "«Коэффициент» на value-доске до старта (строки с пометкой «пропуск» не ставим) — "
+              "после финиша матч появится здесь со счётом по большинству и зафиксированной стороной.")
 
 with tab_live:
   st.caption("Интерактивный 2D-трекер: табло с PP и счётом по периодам, площадка, таймеры удалений "
