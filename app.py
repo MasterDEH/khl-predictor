@@ -1096,7 +1096,10 @@ def pp_prob_sources():
     if len(dn):
       p = art["model"].predict_proba(dn[art["cols"]].fillna(0))[:, 1]
       for gid, ph in zip(dn["game_id"], p):
-        src[int(gid)] = float(ph)
+        # Не перезаписываем предматчевую вероятность из PRED: на доске
+        # коэффициент вводился именно для стороны, выбранной этой вероятностью.
+        # Модель используется только как резерв, если предматчевого прогноза нет.
+        src.setdefault(int(gid), float(ph))
   return src
 
 
