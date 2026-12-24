@@ -263,14 +263,12 @@ def current_game_sec(ev, lb=None):
   sources = [ev]
   if isinstance(lb, dict):
     sources.append(lb)
-  # Поля, явно выраженные в секундах матча.
   for obj in sources:
     for key in ("game_time_seconds", "current_time_seconds", "elapsed_seconds",
                 "match_seconds", "game_seconds", "elapsed_time_seconds"):
       value = obj.get(key)
       if isinstance(value, (int, float)) and value >= 0:
         return int(value)
-  # Возможные вложенные объекты таймера.
   for key in ("timer", "clock", "game_clock", "current_time", "time"):
     nested = ev.get(key)
     if isinstance(nested, dict):
@@ -286,8 +284,6 @@ def current_game_sec(ev, lb=None):
       if parsed is not None:
         return parsed
   timed = []
-  # События ленты содержат seconds как абсолютную шкалу матча; служебные
-  # state/info не используем для часов — их time_s бывает некорректным.
   for event in (ev.get("text_events") or []):
     if not isinstance(event, dict):
       continue
@@ -312,7 +308,6 @@ def current_game_sec(ev, lb=None):
           timed.append(parsed)
   if timed:
     return max(timed)
-  # Запасной источник — liveball, но только явное абсолютное время.
   if isinstance(lb, dict):
     for key in ("game_time_seconds", "elapsed_seconds", "seconds", "game_seconds"):
       value = lb.get(key)
@@ -333,8 +328,6 @@ def ev_period(ev):
             if isinstance(e, dict) and str(e.get("type") or "").lower() == "state"]
   states.sort(key=lambda e: (e.get("seconds") if isinstance(e.get("seconds"), (int, float)) else -1),
               reverse=True)
-  # Маркеры «Начало N периода» / «Окончание N периода» точнее общего поля,
-  # которое у некоторых ответов API обновляется с задержкой.
   for event in states:
     text = str(event.get("text") or "").lower()
     m = re.search(r"(?:начало|окончание)\s+(1|2|3|4|5)\s*[-–]?\s*(?:го)?\s*периода", text)
@@ -349,8 +342,6 @@ def ev_period(ev):
       raw_period = p // 10
   except (TypeError, ValueError):
     pass
-  # Абсолютное seconds — накопленное время матча. Если оно уже перешло
-  # границу следующего периода, исправляем устаревший period из API.
   sec = current_game_sec(ev)
   if sec is not None:
     if sec < 3600:
@@ -398,12 +389,10 @@ def game_clock(ev, lb, gid):
   sec = current_game_sec(ev, lb)
   anchor = CLOCK_ANCHOR.get(gid)
   if anchor and sec is not None:
-    # Не позволяем старому anchor откатить таймер назад после обновления API.
     sec = max(sec, int(anchor[0] + (time.time() - anchor[1])))
   elif anchor:
     sec = int(anchor[0] + (time.time() - anchor[1]))
   if sec is None or sec < base:
-    # Не показываем фиктивную 1-ю минуту, если нет времени текущего периода.
     return None, None
   within = int(min(plen, sec - base))
   minute = min(plen // 60, within // 60 + 1)
@@ -518,7 +507,6 @@ def build_goals(ev, home, away):
     else:
       scorer, team_id = str(author or "?"), event.get("team_id")
     if scorer == "?":
-      # Текст ленты часто выглядит так: «0:1. 9.Фамилия Имя. Команда».
       m = re.search(r"\d+\s*:\s*\d+\.\s*(?:№?\d+[.]\s*)?([^.(]+)", txt)
       if m:
         scorer = m.group(1).strip(" .")
@@ -527,8 +515,6 @@ def build_goals(ev, home, away):
       sec = parse_clock(event.get("time_s") or event.get("time"))
     add_goal(score, sec, event.get("period") or event.get("period_number"), scorer, txt, team_id)
 
-  # Если API отдаёт текущий счёт, а в ленте пропущено событие гола,
-  # не выдумываем автора: оставляем только достоверно найденные голы.
   candidates.sort(key=lambda x: (x["sec"] is None, x["sec"] if x["sec"] is not None else 10 ** 12))
   goals, period_scores, prev = [], {}, (0, 0)
   for item in candidates:
@@ -648,8 +634,6 @@ def tracker_payload(ev, home, away, ta, tb, lb, kr, gid):
       continue
     events.append({"t": t, "zone": zone, "kind": kind, "side": side or "neutral"})
   events.sort(key=lambda x: x["t"])
-  # Владение берём только из отдельного показателя API. «Время в атаке»
-  # и частота событий — другие метрики и не подменяют владение шайбой.
   puck_h = pd.to_numeric(ta.get("total_puck_control_time"), errors="coerce")
   puck_a = pd.to_numeric(tb.get("total_puck_control_time"), errors="coerce")
   poss_h, poss_label = None, ""
@@ -1086,7 +1070,7 @@ def prob_sources():
 
 @st.cache_data(ttl=120, show_spinner=False)
 def pp_prob_sources():
-  """Вероятность «забьёт больше в большинстве» для хозяев (условно без ничьих)."""
+  """Вероятность «забьёт больше в большинстве» для хозяев."""
   src = {}
   pr = read_csv(PRED, ["date"])
   if not pr.empty and "prob_pp_home_win" in pr.columns:
@@ -1185,14 +1169,13 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
                 "match": f"{r.home_team} — {r.away_team}", "score": score_label(r),
                 "side": side, "odds": odds_val, "edge": edge,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
-                "win": bool(win), "push": False,
-                "profit": STAKE * (odds_val - 1) if win else -STAKE})
+                "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
   return out
 
 
-def settled_pp_bets(games_eff, tie_win=False):
+def settled_pp_bets(games_eff):
   """Ставки на «голы в большинстве»: коэффициент вводится вручную на выбранную сторону.
-  Ничья по большинству — возврат ставки (или выигрыш, если выбран режим «ничья = выигрыш»)."""
+  Ничья по голам в большинстве считается проигрышем ставки."""
   probs = pp_prob_sources()
   scores = pp_goals_map()
   man = load_manual()
@@ -1214,18 +1197,12 @@ def settled_pp_bets(games_eff, tie_win=False):
     if edge * 100 <= EDGE_MIN or ps * 100 < PROB_MIN:
       continue
     h, a = sc
-    if h == a:
-      push = not tie_win
-      win = bool(tie_win)
-    else:
-      push = False
-      win = (h > a) if side == "home" else (a > h)
-    profit = 0.0 if push else (STAKE * (odds_val - 1) if win else -STAKE)
+    win = (h > a) if side == "home" else (a > h)
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": f"{h}:{a}",
                 "side": side, "odds": odds_val, "edge": edge,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
-                "win": bool(win), "push": push, "profit": profit})
+                "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
   return out
 
 
@@ -1396,11 +1373,11 @@ with tab_board:
                                                  min_value=1.0, max_value=99.0),
           "ML П2": st.column_config.NumberColumn("ML П2", format="%.2f", step=0.05,
                                                  min_value=1.0, max_value=99.0),
-          "Голы в большинстве": st.column_config.TextColumn("Голы в большинстве",
-                                                            help="Сторона и вероятность забить больше в большинстве"),
-          "Коэффициент": st.column_config.NumberColumn("Коэффициент", format="%.2f", step=0.05,
-                                                       min_value=1.0, max_value=99.0,
-                                                       help="К coefficient БК на выбранную сторону (голы в большинстве)"),
+          "Голы в большинстве": st.column_config.TextColumn(
+              "Голы в большинстве", help="Сторона и вероятность забить больше в большинстве"),
+          "Коэффициент": st.column_config.NumberColumn(
+              "Коэффициент", format="%.2f", step=0.05, min_value=1.0, max_value=99.0,
+              help="Коэффициент БК на выбранную сторону (голы в большинстве)"),
       })
 
   changed = False
@@ -1429,7 +1406,7 @@ with tab_board:
 
   st.markdown('<div class="note">Край п.п. — перевес нашей вероятности над линией по выгодной стороне. '
               '«Голы в большинстве» — сторона и её вероятность по второй модели; в «Коэффициент» впиши '
-              'кэффициент БК именно на эту сторону. Ручные коэффициенты общие для всех пользователей. '
+              'коэффициент БК именно на эту сторону. Ручные коэффициенты общие для всех пользователей. '
               'Матч пропадает с доски в момент старта; прогноз и линия фиксируются в журнале.</div>',
               unsafe_allow_html=True)
 
@@ -1447,15 +1424,13 @@ with tab_stats:
     score_head = "Счёт"
     export_name = "khl_bets.csv"
   else:
-    tie_mode = st.radio("Ничья по голам в большинстве", ["возврат ставки", "выигрыш"],
-                        horizontal=True, key="pp_tie_mode")
     st.markdown(
         f'<div class="note">Голы в большинстве: ставка {STAKE:.0f} ₽ на сторону из колонки «Голы в большинстве», '
         f'коэффициент — введённый тобой вручную. Правила те же: край &gt; {EDGE_MIN:.1f} п.п., '
         f'вероятность ≥ {PROB_MIN:.0f}%. Счёт — только голы в большинстве. '
-        f'Ничья по большинству сейчас: <b>{tie_mode}</b>.</div>',
+        f'<b>Ничья по голам в большинстве считается проигрышем.</b></div>',
         unsafe_allow_html=True)
-    bets = settled_pp_bets(games, tie_win=(tie_mode == "выигрыш")) if not games.empty else []
+    bets = settled_pp_bets(games) if not games.empty else []
     cols = PP_COLS
     score_head = "Счёт (PP)"
     export_name = "khl_bets_pp.csv"
@@ -1464,8 +1439,7 @@ with tab_stats:
   n = len(bets)
   profit = sum(b["profit"] for b in bets)
   roi = profit / (STAKE * n) if n else 0.0
-  decided = [b for b in bets if not b.get("push")]
-  wr = sum(b["win"] for b in decided) / len(decided) if decided else 0.0
+  wr = sum(b["win"] for b in bets) / n if n else 0.0
   avg_odds = sum(b["odds"] for b in bets) / n if n else 0.0
   k1, k2, k3, k4 = st.columns(4)
   k1.markdown(f'<div class="kpi {"green" if profit >= 0 else "red"}"><div class="v">{profit:+.2f} ₽</div>'
@@ -1476,9 +1450,7 @@ with tab_stats:
               f'<div class="l">винрейт</div></div>', unsafe_allow_html=True)
   k4.markdown(f'<div class="kpi amber"><div class="v">{avg_odds:.2f}</div>'
               f'<div class="l">средний коэффициент</div></div>', unsafe_allow_html=True)
-  pushes = n - len(decided)
-  st.markdown(f'<div class="note">Рассчитанных ставок: {n}'
-              + (f' · возвратов: {pushes}' if pushes else '') + '</div>', unsafe_allow_html=True)
+  st.markdown(f'<div class="note">Рассчитанных ставок: {n}</div>', unsafe_allow_html=True)
 
   if n:
     cum, running = [], 0.0
@@ -1491,7 +1463,7 @@ with tab_stats:
         "Дата": b["date"].strftime("%d.%m.%Y"),
         "Матч": b["match"], score_head: b["score"], "Рекомендация": b["rec"],
         "Край п.п.": fmt_pp(b["edge"] * 100), "Результат ставки": b["profit"],
-        "Итог": "➖ возврат" if b.get("push") else ("✅ выигрыш" if b["win"] else "❌ проигрыш"),
+        "Итог": "✅ выигрыш" if b["win"] else "❌ проигрыш",
     } for b in bets], columns=cols)
 
 
@@ -1499,20 +1471,10 @@ with tab_stats:
       out = []
       for col in cols:
         if col == "Результат ставки":
-          val = row[col]
-          if val > 0:
-            out.append("color:#bbf7d0; font-weight:700")
-          elif val < 0:
-            out.append("color:#fecaca; font-weight:700")
-          else:
-            out.append("color:#8fa8bd; font-weight:700")
+          out.append("color:#bbf7d0; font-weight:700" if row[col] >= 0
+                     else "color:#fecaca; font-weight:700")
         elif col == "Итог":
-          if "выигрыш" in row[col]:
-            out.append("color:#bbf7d0")
-          elif "проигрыш" in row[col]:
-            out.append("color:#fecaca")
-          else:
-            out.append("color:#8fa8bd")
+          out.append("color:#bbf7d0" if "выигрыш" in row[col] else "color:#fecaca")
         else:
           out.append("")
       return out
@@ -1529,7 +1491,7 @@ with tab_stats:
     else:
       st.info("Пока нет рассчитанных ставок по голам в большинстве. Впиши коэффициент БК в колонку "
               "«Коэффициент» на value-доске до старта матча — после финиша матч появится здесь "
-              "со счётом по большинству и результатом.")
+              "со счётом по большинству и результатом. Ничья по большинству = проигрыш.")
 
 with tab_live:
   st.caption("Интерактивный 2D-трекер: табло с PP и счётом по периодам, площадка, таймеры удалений "
