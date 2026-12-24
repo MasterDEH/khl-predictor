@@ -244,11 +244,9 @@ def clock_sec(obj):
     parsed = parse_clock(value)
     if parsed is not None:
       return parsed
-    # В массиве goals API поле time — числовое абсолютное время матча в секундах.
     if k in ("time", "game_time", "period_time", "match_time", "game_clock", "current_time") \
         and isinstance(value, (int, float)) and value >= 0:
       return int(value)
-  # В text_events поле seconds — монотонное абсолютное время матча.
   for k in ("seconds", "sec", "second", "elapsed"):
     v = obj.get(k)
     if isinstance(v, (int, float)) and v >= 0:
