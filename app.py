@@ -1155,7 +1155,7 @@ def pp_goals_live(gid):
 
 
 def pp_score_for(gid, scores):
-  """Счёт голов в большинстве: CSV -> API -> 0:0, если данных нет (ничья = проигрыш)."""
+  """Счёт голов в большинстве: CSV -> API -> условный 0:0, если данных нет."""
   sc = scores.get(gid)
   if sc is not None:
     return sc
@@ -1209,7 +1209,6 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
       continue
     home_won = r.score_h > r.score_a
     win = (side == "home" and home_won) or (side == "away" and not home_won)
-    # edge уже в процентных пунктах (пришёл из cands) — НЕ умножаем повторно.
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": score_label(r),
                 "side": side, "odds": odds_val, "edge": edge,
@@ -1219,9 +1218,12 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
 
 
 def settled_pp_bets(games_eff):
-  """Голы в большинстве: сторона и вероятность ЗАФИКСИрованы в момент ввода коэффициента.
-  Показываем ВСЕ завершённые матчи, где есть коэффициент; счёт большинства —
-  team_game_stats.csv, затем карточка API, затем 0:0 (ничья = проигрыш)."""
+  """Голы в большинстве: сторона и вероятность берутся ИЗ ФИКСАЦИИ, сделанной при вводе
+  коэффициента (pp_side / pp_prob). Ничего не пересчитывается задним числом:
+  матч с пометкой «пропуск» (pp_prob < порога) в статистику не попадёт никогда.
+  Наследие (коэффициент введён до фиксации): сторона восстанавливается по тому,
+  какой коэффициент заполнен, вероятность — из предматчевых источников.
+  Счёт по большинству: team_game_stats.csv -> карточка API -> 0:0 (ничья = проигрыш)."""
   scores = pp_goals_map()
   man = load_manual()
   probs = pp_prob_sources()
@@ -1231,33 +1233,38 @@ def settled_pp_bets(games_eff):
     gid = int(r.game_id)
     m = man.get(gid, {})
     side = m.get("pp_side")
+    ps = m.get("pp_prob")
     odds_val = None
     if side in ("home", "away"):
       odds_val = m.get("pp_home") if side == "home" else m.get("pp_away")
     else:
-      # Наследие: стороны не зафиксированы — восстанавливаем по введённому коэффициенту.
-      h_odds, a_odds = m.get("pp_home"), m.get("pp_away")
-      if isinstance(h_odds, (int, float)) and h_odds > 1 and not (isinstance(a_odds, (int, float)) and a_odds > 1):
-        side, odds_val = "home", h_odds
-      elif isinstance(a_odds, (int, float)) and a_odds > 1 and not (isinstance(h_odds, (int, float)) and h_odds > 1):
-        side, odds_val = "away", a_odds
-      elif isinstance(h_odds, (int, float)) and h_odds > 1 and isinstance(a_odds, (int, float)) and a_odds > 1:
+      h_o, a_o = m.get("pp_home"), m.get("pp_away")
+      h_ok = isinstance(h_o, (int, float)) and pd.notna(h_o) and h_o > 1
+      a_ok = isinstance(a_o, (int, float)) and pd.notna(a_o) and a_o > 1
+      if h_ok and not a_ok:
+        side, odds_val = "home", h_o
+      elif a_ok and not h_ok:
+        side, odds_val = "away", a_o
+      elif h_ok and a_ok:
         p = probs.get(gid)
         side = "home" if (p is not None and p >= 0.5) else "away"
-        odds_val = h_odds if side == "home" else a_odds
-    if side not in ("home", "away") or not (isinstance(odds_val, (int, float)) and pd.notna(odds_val) and odds_val > 1):
+        odds_val = h_o if side == "home" else a_o
+      else:
+        side = None
+    if side not in ("home", "away"):
       continue
-    ps = m.get("pp_prob")
+    if not (isinstance(odds_val, (int, float)) and pd.notna(odds_val) and odds_val > 1):
+      continue
     if ps is None:
       p = probs.get(gid)
-      if p is not None:
-        ps = float(p) if side == "home" else 1.0 - float(p)
+      ps = (float(p) if side == "home" else 1.0 - float(p)) if p is not None else None
+    if ps is None or ps < PP_PROB_MIN:
+      continue
     h, a = pp_score_for(gid, scores)
     win = (h > a) if side == "home" else (a > h)
-    edge = (ps - 1.0 / odds_val) * 100 if ps is not None else None
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": f"{h}:{a}",
-                "side": side, "odds": float(odds_val), "edge": edge,
+                "side": side, "odds": float(odds_val), "edge": (ps - 1.0 / odds_val) * 100,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
                 "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
   return out
@@ -1457,8 +1464,6 @@ with tab_board:
       field = "pp_home" if pp_sides[i] == "home" else "pp_away"
       if new_v is not None and new_v > 1:
         upd[field] = new_v
-        # Фиксируем сторону и вероятность ставки вместе с коэффициентом:
-        # история не должна зависеть от будущих обновлений модели.
         upd["pp_side"] = pp_sides[i]
         upd["pp_prob"] = pp_probs[i]
       else:
@@ -1473,7 +1478,7 @@ with tab_board:
     st.rerun()
 
   st.markdown('<div class="note">Край п.п. и фильтр относятся только к победам. '
-              f'«Голы в большинстве» — фаворит модели; в статистику идут матчи с уверенностью '
+              f'«Голы в большинстве» — фаворит модели; в статистику идут только матчи с уверенностью '
               f'≥ {PP_PROB_MIN:.0%} (помеченные «пропуск» не ставим). Введённый коэффициент привязывается '
               'к стороне и вероятности на момент ввода и больше не пересчитывается. '
               'Матч пропадает с доски в момент старта; прогноз и линия фиксируются в журнале.</div>',
@@ -1492,9 +1497,10 @@ with tab_stats:
     cols, score_head, export_name = BET_COLS, "Счёт", "khl_bets.csv"
   else:
     st.markdown(
-        f'<div class="note">Голы в большинстве: показываются <b>все завершённые матчи с введённым '
-        f'коэффициентом</b>. Сторона и вероятность ставки взяты из фиксации на момент ввода коэффициента '
-        f'(порог уверенности {PP_PROB_MIN:.0%} применяется только при вводе). '
+        f'<div class="note">Голы в большинстве: ставка {STAKE:.0f} ₽ на фаворита модели '
+        f'при уверенности <b>≥ {PP_PROB_MIN:.0%}</b>. Сторона и вероятность берутся из фиксации '
+        f'в момент ввода коэффициента и не пересчитываются; матчи с пометкой «пропуск» в статистику '
+        f'не попадают. Учитываются все сыгранные матчи с введённым коэффициентом. '
         f'Счёт по большинству: статистика команд → карточка API → 0:0. '
         f'<b>Ничья по голам в большинстве = проигрыш.</b></div>',
         unsafe_allow_html=True)
@@ -1569,9 +1575,9 @@ with tab_stats:
       st.info("Пока нет рассчитанных ставок. Результаты появятся после финиша матчей, по которым "
               "заранее зафиксированы прогноз и линия (край > 4.5 п.п., вероятность ≥ 45%).")
     else:
-      st.info("Пока нет завершённых матчей с введённым коэффициентом. Впиши кэф в колонку "
-              "«Коэффициент» на value-доске до старта (строки с пометкой «пропуск» не ставим) — "
-              "после финиша матч появится здесь со счётом по большинству и зафиксированной стороной.")
+      st.info("Пока нет завершённых матчей с зафиксированной ставкой (уверенность ≥ 60% и введённый "
+              "коэффициент). Впиши кэф в колонку «Коэффициент» на value-доске до старта — сторона и "
+              "вероятность зафиксируются, и после финиша матч появится здесь.")
 
 with tab_live:
   st.caption("Интерактивный 2D-трекер: табло с PP и счётом по периодам, площадка, таймеры удалений "
