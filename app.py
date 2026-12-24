@@ -1156,10 +1156,19 @@ def pp_goals_live(gid):
 
 
 def pp_score_for(gid, scores):
+  """Счёт голов в большинстве: CSV -> API -> условный 0:0, если данных нет."""
   sc = scores.get(gid)
   if sc is not None:
     return sc
-  return pp_goals_live(gid)
+
+  sc = pp_goals_live(gid)
+  if sc is not None:
+    return sc
+
+  # Матч остаётся в статистике при отсутствии PP-данных.
+  # 0:0 считается ничьей по голам в большинстве, а согласно правилам
+  # settled_pp_bets() ничья трактуется как проигрыш ставки.
+  return (0, 0)
 
 
 def odds_for(gid, journal, odds_df):
