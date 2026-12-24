@@ -1167,15 +1167,16 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
     win = (side == "home" and home_won) or (side == "away" and not home_won)
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": score_label(r),
-                "side": side, "odds": odds_val, "edge": edge,
+                "side": side, "odds": odds_val, "edge": edge * 100,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
                 "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
   return out
 
 
 def settled_pp_bets(games_eff):
-  """Ставки на «голы в большинстве»: коэффициент вводится вручную на выбранную сторону.
-  Ничья по голам в большинстве считается проигрышем ставки."""
+  """Голы в большинстве: БЕЗ фильтров — в каждом матче ставим на фаворита модели.
+  Ничья по голам в большинстве считается проигрышем.
+  Деньги считаем по введённому коэффициенту; если его нет — исход показываем, прибыль не считаем."""
   probs = pp_prob_sources()
   scores = pp_goals_map()
   man = load_manual()
@@ -1191,18 +1192,17 @@ def settled_pp_bets(games_eff):
     ps = p if side == "home" else 1.0 - p
     m = man.get(gid, {})
     odds_val = m.get("pp_home") if side == "home" else m.get("pp_away")
-    if not isinstance(odds_val, (int, float)) or odds_val <= 1:
-      continue
-    edge = ps - 1.0 / odds_val
-    if edge * 100 <= EDGE_MIN or ps * 100 < PROB_MIN:
-      continue
+    has_odds = isinstance(odds_val, (int, float)) and pd.notna(odds_val) and odds_val > 1
     h, a = sc
     win = (h > a) if side == "home" else (a > h)
+    edge = (ps - 1.0 / odds_val) * 100 if has_odds else None
+    profit = (STAKE * (odds_val - 1) if win else -STAKE) if has_odds else None
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": f"{h}:{a}",
-                "side": side, "odds": odds_val, "edge": edge,
-                "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
-                "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
+                "side": side, "odds": float(odds_val) if has_odds else None, "edge": edge,
+                "rec": (f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}" if has_odds
+                        else f"{'П1' if side == 'home' else 'П2'} · {ps:.0%}"),
+                "win": bool(win), "profit": profit})
   return out
 
 
@@ -1277,7 +1277,7 @@ tab_board, tab_stats, tab_live, tab_match = st.tabs(
     ["📊 Value-доска", "🧾 Статистика", "🔴 Live", "🎬 Матч: лента и видео"])
 
 with tab_board:
-  st.slider("Мин. край, п.п.", 0.0, 15.0, step=0.5, key="min_edge")
+  st.slider("Мин. край, п.п. (только для побед)", 0.0, 15.0, step=0.5, key="min_edge")
   thr = float(st.session_state.min_edge)
 
   board = pred.copy()
@@ -1374,7 +1374,7 @@ with tab_board:
           "ML П2": st.column_config.NumberColumn("ML П2", format="%.2f", step=0.05,
                                                  min_value=1.0, max_value=99.0),
           "Голы в большинстве": st.column_config.TextColumn(
-              "Голы в большинстве", help="Сторона и вероятность забить больше в большинстве"),
+              "Голы в большинстве", help="Фаворит модели и его вероятность — без фильтров, на каждый матч"),
           "Коэффициент": st.column_config.NumberColumn(
               "Коэффициент", format="%.2f", step=0.05, min_value=1.0, max_value=99.0,
               help="Коэффициент БК на выбранную сторону (голы в большинстве)"),
@@ -1404,8 +1404,8 @@ with tab_board:
     st.toast("Коэффициенты сохранены — край и рекомендация пересчитаны")
     st.rerun()
 
-  st.markdown('<div class="note">Край п.п. — перевес нашей вероятности над линией по выгодной стороне. '
-              '«Голы в большинстве» — сторона и её вероятность по второй модели; в «Коэффициент» впиши '
+  st.markdown('<div class="note">Край п.п. и фильтр относятся только к победам. '
+              '«Голы в большинстве» — фаворит модели на каждый матч без фильтров; в «Коэффициент» впиши '
               'коэффициент БК именно на эту сторону. Ручные коэффициенты общие для всех пользователей. '
               'Матч пропадает с доски в момент старта; прогноз и линия фиксируются в журнале.</div>',
               unsafe_allow_html=True)
@@ -1425,10 +1425,10 @@ with tab_stats:
     export_name = "khl_bets.csv"
   else:
     st.markdown(
-        f'<div class="note">Голы в большинстве: ставка {STAKE:.0f} ₽ на сторону из колонки «Голы в большинстве», '
-        f'коэффициент — введённый тобой вручную. Правила те же: край &gt; {EDGE_MIN:.1f} п.п., '
-        f'вероятность ≥ {PROB_MIN:.0f}%. Счёт — только голы в большинстве. '
-        f'<b>Ничья по голам в большинстве считается проигрышем.</b></div>',
+        f'<div class="note">Голы в большинстве: <b>без фильтров</b> — ставка {STAKE:.0f} ₽ на фаворита модели '
+        f'в каждом матче. Счёт — только голы в большинстве. '
+        f'<b>Ничья по голам в большинстве считается проигрышем.</b> '
+        f'Прибыль считаем по введённым коэффициентам; где коэффициента нет — исход есть, денег нет.</div>',
         unsafe_allow_html=True)
     bets = settled_pp_bets(games) if not games.empty else []
     cols = PP_COLS
@@ -1436,11 +1436,12 @@ with tab_stats:
     export_name = "khl_bets_pp.csv"
 
   bets.sort(key=lambda b: b["date"], reverse=True)
-  n = len(bets)
-  profit = sum(b["profit"] for b in bets)
-  roi = profit / (STAKE * n) if n else 0.0
+  money = [b for b in bets if b.get("profit") is not None]
+  n, nm = len(bets), len(money)
+  profit = sum(b["profit"] for b in money)
+  roi = profit / (STAKE * nm) if nm else 0.0
   wr = sum(b["win"] for b in bets) / n if n else 0.0
-  avg_odds = sum(b["odds"] for b in bets) / n if n else 0.0
+  avg_odds = sum(b["odds"] for b in money) / nm if nm else 0.0
   k1, k2, k3, k4 = st.columns(4)
   k1.markdown(f'<div class="kpi {"green" if profit >= 0 else "red"}"><div class="v">{profit:+.2f} ₽</div>'
               f'<div class="l">прибыль</div></div>', unsafe_allow_html=True)
@@ -1450,19 +1451,24 @@ with tab_stats:
               f'<div class="l">винрейт</div></div>', unsafe_allow_html=True)
   k4.markdown(f'<div class="kpi amber"><div class="v">{avg_odds:.2f}</div>'
               f'<div class="l">средний коэффициент</div></div>', unsafe_allow_html=True)
-  st.markdown(f'<div class="note">Рассчитанных ставок: {n}</div>', unsafe_allow_html=True)
+  note = f"Матчей в расчёте: {n}"
+  if market != "Победы":
+    note += f" · с коэффициентом: {nm}" + (f" · без коэффициента: {n - nm}" if n - nm else "")
+  st.markdown(f'<div class="note">{note}</div>', unsafe_allow_html=True)
 
   if n:
-    cum, running = [], 0.0
-    for b in sorted(bets, key=lambda x: x["date"]):
-      running += b["profit"]
-      cum.append({"Дата": b["date"], "Накопленная прибыль": running})
-    st.line_chart(pd.DataFrame(cum).set_index("Дата"), height=220,
-                  color=["#22c55e" if profit >= 0 else "#ef4444"])
+    if money:
+      cum, running = [], 0.0
+      for b in sorted(money, key=lambda x: x["date"]):
+        running += b["profit"]
+        cum.append({"Дата": b["date"], "Накопленная прибыль": running})
+      st.line_chart(pd.DataFrame(cum).set_index("Дата"), height=220,
+                    color=["#22c55e" if profit >= 0 else "#ef4444"])
     bdf = pd.DataFrame([{
         "Дата": b["date"].strftime("%d.%m.%Y"),
         "Матч": b["match"], score_head: b["score"], "Рекомендация": b["rec"],
-        "Край п.п.": fmt_pp(b["edge"] * 100), "Результат ставки": b["profit"],
+        "Край п.п.": fmt_pp(b["edge"]),
+        "Результат ставки": b["profit"] if b["profit"] is not None else float("nan"),
         "Итог": "✅ выигрыш" if b["win"] else "❌ проигрыш",
     } for b in bets], columns=cols)
 
@@ -1471,8 +1477,12 @@ with tab_stats:
       out = []
       for col in cols:
         if col == "Результат ставки":
-          out.append("color:#bbf7d0; font-weight:700" if row[col] >= 0
-                     else "color:#fecaca; font-weight:700")
+          val = row[col]
+          if pd.isna(val):
+            out.append("color:#8fa8bd")
+          else:
+            out.append("color:#bbf7d0; font-weight:700" if val >= 0
+                       else "color:#fecaca; font-weight:700")
         elif col == "Итог":
           out.append("color:#bbf7d0" if "выигрыш" in row[col] else "color:#fecaca")
         else:
@@ -1480,7 +1490,8 @@ with tab_stats:
       return out
 
 
-    sty = (bdf.style.format({"Результат ставки": lambda x: f"{x:+.2f}"}).apply(bet_style, axis=1))
+    sty = (bdf.style.format({"Результат ставки": lambda x: "—" if pd.isna(x) else f"{x:+.2f}"})
+           .apply(bet_style, axis=1))
     st.dataframe(sty, use_container_width=True, hide_index=True, height=420)
     st.download_button("⬇ Экспорт ставок CSV", bdf.to_csv(index=False).encode("utf-8-sig"),
                        export_name, "text/csv")
@@ -1489,9 +1500,9 @@ with tab_stats:
       st.info("Пока нет рассчитанных ставок. Результаты появятся после финиша матчей, по которым "
               "заранее зафиксированы прогноз и линия (край > 4.5 п.п., вероятность ≥ 45%).")
     else:
-      st.info("Пока нет рассчитанных ставок по голам в большинстве. Впиши коэффициент БК в колонку "
-              "«Коэффициент» на value-доске до старта матча — после финиша матч появится здесь "
-              "со счётом по большинству и результатом. Ничья по большинству = проигрыш.")
+      st.info("Пока нет матчей для расчёта по голам в большинстве. Нужны сыгранные матчи с прогнозом "
+              "и счётом по большинству. Коэффициент БК впиши в колонку «Коэффициент» на value-доске "
+              "до старта — тогда добавится и денежный результат. Ничья по большинству = проигрыш.")
 
 with tab_live:
   st.caption("Интерактивный 2D-трекер: табло с PP и счётом по периодам, площадка, таймеры удалений "
