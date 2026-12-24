@@ -1131,6 +1131,37 @@ def pp_goals_map():
   return {int(k): (int(hp[k]), int(ap[k])) for k in hp.index.intersection(ap.index)}
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def pp_goals_live(gid):
+  """Запасной источник счёта по большинству: карточка матча в API,
+  пока team_game_stats.csv ещё не обновился ботом."""
+  ev = fetch_event(gid)
+  if not ev:
+    return None
+
+  def team_pp(team):
+    if not isinstance(team, dict):
+      return None
+    for k in ("power_play_goals", "pp_goals", "goals_pp", "ppg", "pp_goals_for"):
+      v = pd.to_numeric(team.get(k), errors="coerce")
+      if pd.notna(v):
+        return int(v)
+    return None
+
+  h = team_pp(ev.get("team_a"))
+  a = team_pp(ev.get("team_b"))
+  if h is None or a is None:
+    return None
+  return (h, a)
+
+
+def pp_score_for(gid, scores):
+  sc = scores.get(gid)
+  if sc is not None:
+    return sc
+  return pp_goals_live(gid)
+
+
 def odds_for(gid, journal, odds_df):
   j = journal.get(gid) or {}
   if j.get("oh") and j.get("oa"):
@@ -1175,6 +1206,7 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
       continue
     home_won = r.score_h > r.score_a
     win = (side == "home" and home_won) or (side == "away" and not home_won)
+    # edge уже в процентных пунктах (пришёл из cands) — НЕ умножаем повторно.
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": score_label(r),
                 "side": side, "odds": odds_val, "edge": edge,
@@ -1185,21 +1217,19 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
 
 def settled_pp_bets(games_eff):
   """Голы в большинстве: фаворит модели при уверенности >= PP_PROB_MIN.
-  Только матчи, стартовавшие сегодня или позже, и только с введённым коэффициентом.
+  Считаются все сыгранные матчи, где введён коэффициент (фильтра по дате нет —
+  ретро-шум исключён самим требованием коэффициента).
+  Счёт по большинству: team_game_stats.csv, а если его там ещё нет — карточка API.
   Ничья по голам в большинстве считается проигрышем."""
   probs = pp_prob_sources()
   scores = pp_goals_map()
   man = load_manual()
-  today = pd.Timestamp.now(tz="Europe/Moscow").date()
   out = []
   fin = games_eff[games_eff["state"] == "finished"]
   for r in fin.itertuples(index=False):
-    if pd.to_datetime(r.start_at_utc).date() < today:
-      continue
     gid = int(r.game_id)
     p = probs.get(gid)
-    sc = scores.get(gid)
-    if p is None or sc is None:
+    if p is None:
       continue
     side = "home" if p >= 0.5 else "away"
     ps = p if side == "home" else 1.0 - p
@@ -1208,6 +1238,9 @@ def settled_pp_bets(games_eff):
     m = man.get(gid, {})
     odds_val = m.get("pp_home") if side == "home" else m.get("pp_away")
     if not (isinstance(odds_val, (int, float)) and pd.notna(odds_val) and odds_val > 1):
+      continue
+    sc = pp_score_for(gid, scores)
+    if sc is None:
       continue
     h, a = sc
     win = (h > a) if side == "home" else (a > h)
@@ -1426,7 +1459,6 @@ with tab_board:
 
 with tab_stats:
   market = st.radio("Рынок", ["Победы", "Голы в большинстве"], horizontal=True, key="stats_market")
-  today_str = pd.Timestamp.now(tz="Europe/Moscow").strftime("%d.%m.%Y")
 
   if market == "Победы":
     st.markdown(
@@ -1439,9 +1471,9 @@ with tab_stats:
   else:
     st.markdown(
         f'<div class="note">Голы в большинстве: ставка {STAKE:.0f} ₽ на фаворита модели '
-        f'при уверенности <b>≥ {PP_PROB_MIN:.0%}</b> (порог подтверждён на двух срезах сезона). '
-        f'Учитываются только матчи, стартовавшие сегодня ({today_str}) или позже, и только с введённым '
-        f'коэффициентом. Счёт — только голы в большинстве. '
+        f'при уверенности <b>≥ {PP_PROB_MIN:.0%}</b>. Учитываются все сыгранные матчи, где введён '
+        f'коэффициент БК (фильтра по дате нет). Счёт по большинству берётся из статистики команд, '
+        f'а пока она не обновилась — из карточки матча. '
         f'<b>Ничья по голам в большинстве = проигрыш.</b></div>',
         unsafe_allow_html=True)
     st.markdown(
@@ -1515,9 +1547,9 @@ with tab_stats:
       st.info("Пока нет рассчитанных ставок. Результаты появятся после финиша матчей, по которым "
               "заранее зафиксированы прогноз и линия (край > 4.5 п.п., вероятность ≥ 45%).")
     else:
-      st.info(f"Сегодня ({today_str}) ещё нет завершённых матчей с уверенностью ≥ {PP_PROB_MIN:.0%} "
-              "и введённым коэффициентом. Впиши кэф в колонку «Коэффициент» на value-доске до старта "
-              "(строки с пометкой «пропуск» не ставим) — после финиша матч появится здесь.")
+      st.info("Пока нет завершённых матчей с уверенностью ≥ 60% и введённым коэффициентом. "
+              "Впиши кэф в колонку «Коэффициент» на value-доске до старта (строки с пометкой "
+              "«пропуск» не ставим) — после финиша матч появится здесь со счётом по большинству.")
 
 with tab_live:
   st.caption("Интерактивный 2D-трекер: табло с PP и счётом по периодам, площадка, таймеры удалений "
