@@ -46,9 +46,6 @@ POSS_HOME = "#22c55e"
 POSS_AWAY = "#ef4444"
 CLOCK_ANCHOR = {}
 
-# Старт учёта ставок на голы в большинстве: старые матчи не учитываем.
-PP_STATS_START = pd.Timestamp("2026-12-24", tz="Europe/Moscow")
-
 TEAM_COLORS = {
     "Сибирь": "#0b57d0", "Амур": "#f97316", "СКА": "#d0021b", "ЦСКА": "#c8102e",
     "Авангард": "#e11d48", "Барыс": "#0ea5e9", "Трактор": "#f59e0b", "Локомотив": "#2563eb",
@@ -1177,17 +1174,18 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
 
 
 def settled_pp_bets(games_eff):
-  """Голы в большинстве: без фильтров по краю — ставим на фаворита модели.
-  Учитываем только матчи начиная с PP_STATS_START и только с введённым коэффициентом БК.
+  """Голы в большинстве: без фильтров по краю/вероятности — ставим на фаворита модели.
+  Учитываем ТОЛЬКО матчи, стартовавшие сегодня или позже, и ТОЛЬКО те, где введён коэффициент.
   Ничья по голам в большинстве считается проигрышем."""
   probs = pp_prob_sources()
   scores = pp_goals_map()
   man = load_manual()
+  today = pd.Timestamp.now(tz="Europe/Moscow").date()
   out = []
   fin = games_eff[games_eff["state"] == "finished"]
   for r in fin.itertuples(index=False):
-    start = r.start_at_utc
-    if pd.isna(start) or start < PP_STATS_START:
+    started = pd.to_datetime(r.start_at_utc).date()
+    if started < today:
       continue
     gid = int(r.game_id)
     p = probs.get(gid)
@@ -1198,13 +1196,14 @@ def settled_pp_bets(games_eff):
     ps = p if side == "home" else 1.0 - p
     m = man.get(gid, {})
     odds_val = m.get("pp_home") if side == "home" else m.get("pp_away")
-    if not isinstance(odds_val, (int, float)) or pd.isna(odds_val) or odds_val <= 1:
+    if not (isinstance(odds_val, (int, float)) and pd.notna(odds_val) and odds_val > 1):
       continue
     h, a = sc
     win = (h > a) if side == "home" else (a > h)
-    out.append({"date": start, "gid": gid,
+    edge = (ps - 1.0 / odds_val) * 100
+    out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": f"{h}:{a}",
-                "side": side, "odds": float(odds_val), "edge": (ps - 1.0 / odds_val) * 100,
+                "side": side, "odds": float(odds_val), "edge": edge,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
                 "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
   return out
@@ -1416,6 +1415,7 @@ with tab_board:
 
 with tab_stats:
   market = st.radio("Рынок", ["Победы", "Голы в большинстве"], horizontal=True, key="stats_market")
+  today_str = pd.Timestamp.now(tz="Europe/Moscow").strftime("%d.%m.%Y")
 
   if market == "Победы":
     st.markdown(
@@ -1427,26 +1427,25 @@ with tab_stats:
     cols = BET_COLS
     score_head = "Счёт"
     export_name = "khl_bets.csv"
-    count_note = f"Рассчитанных ставок: {len(bets)}"
   else:
     st.markdown(
-        f'<div class="note">Голы в большинстве: <b>без фильтров по краю</b> — ставка {STAKE:.0f} ₽ на фаворита '
-        f'модели. Учитываем только матчи начиная с <b>{PP_STATS_START:%d.%m.%Y}</b> и только те, '
+        f'<div class="note">Голы в большинстве: <b>без фильтров</b> — ставка {STAKE:.0f} ₽ на фаворита модели. '
+        f'Учитываются <b>только матчи, стартовавшие сегодня ({today_str}) или позже</b>, и только те, '
         f'где введён коэффициент БК. Счёт — только голы в большинстве. '
-        f'<b>Ничья по голам в большинстве считается проигрышем.</b></div>',
+        f'<b>Ничья по голам в большинстве = проигрыш.</b></div>',
         unsafe_allow_html=True)
     bets = settled_pp_bets(games) if not games.empty else []
     cols = PP_COLS
     score_head = "Счёт (PP)"
     export_name = "khl_bets_pp.csv"
-    count_note = f"Рассчитанных ставок: {len(bets)} · старт учёта: {PP_STATS_START:%d.%m.%Y}"
 
   bets.sort(key=lambda b: b["date"], reverse=True)
-  n = len(bets)
-  profit = sum(b["profit"] for b in bets)
-  roi = profit / (STAKE * n) if n else 0.0
+  money = [b for b in bets if b.get("profit") is not None]
+  n, nm = len(bets), len(money)
+  profit = sum(b["profit"] for b in money)
+  roi = profit / (STAKE * nm) if nm else 0.0
   wr = sum(b["win"] for b in bets) / n if n else 0.0
-  avg_odds = sum(b["odds"] for b in bets) / n if n else 0.0
+  avg_odds = sum(b["odds"] for b in money) / nm if nm else 0.0
   k1, k2, k3, k4 = st.columns(4)
   k1.markdown(f'<div class="kpi {"green" if profit >= 0 else "red"}"><div class="v">{profit:+.2f} ₽</div>'
               f'<div class="l">прибыль</div></div>', unsafe_allow_html=True)
@@ -1456,19 +1455,21 @@ with tab_stats:
               f'<div class="l">винрейт</div></div>', unsafe_allow_html=True)
   k4.markdown(f'<div class="kpi amber"><div class="v">{avg_odds:.2f}</div>'
               f'<div class="l">средний коэффициент</div></div>', unsafe_allow_html=True)
-  st.markdown(f'<div class="note">{count_note}</div>', unsafe_allow_html=True)
+  st.markdown(f'<div class="note">Ставок в расчёте: {n}</div>', unsafe_allow_html=True)
 
   if n:
-    cum, running = [], 0.0
-    for b in sorted(bets, key=lambda x: x["date"]):
-      running += b["profit"]
-      cum.append({"Дата": b["date"], "Накопленная прибыль": running})
-    st.line_chart(pd.DataFrame(cum).set_index("Дата"), height=220,
-                  color=["#22c55e" if profit >= 0 else "#ef4444"])
+    if money:
+      cum, running = [], 0.0
+      for b in sorted(money, key=lambda x: x["date"]):
+        running += b["profit"]
+        cum.append({"Дата": b["date"], "Накопленная прибыль": running})
+      st.line_chart(pd.DataFrame(cum).set_index("Дата"), height=220,
+                    color=["#22c55e" if profit >= 0 else "#ef4444"])
     bdf = pd.DataFrame([{
         "Дата": b["date"].strftime("%d.%m.%Y"),
         "Матч": b["match"], score_head: b["score"], "Рекомендация": b["rec"],
-        "Край п.п.": fmt_pp(b["edge"]), "Результат ставки": b["profit"],
+        "Край п.п.": fmt_pp(b["edge"]),
+        "Результат ставки": b["profit"] if b["profit"] is not None else float("nan"),
         "Итог": "✅ выигрыш" if b["win"] else "❌ проигрыш",
     } for b in bets], columns=cols)
 
@@ -1477,8 +1478,12 @@ with tab_stats:
       out = []
       for col in cols:
         if col == "Результат ставки":
-          out.append("color:#bbf7d0; font-weight:700" if row[col] >= 0
-                     else "color:#fecaca; font-weight:700")
+          val = row[col]
+          if pd.isna(val):
+            out.append("color:#8fa8bd")
+          else:
+            out.append("color:#bbf7d0; font-weight:700" if val >= 0
+                       else "color:#fecaca; font-weight:700")
         elif col == "Итог":
           out.append("color:#bbf7d0" if "выигрыш" in row[col] else "color:#fecaca")
         else:
@@ -1486,7 +1491,8 @@ with tab_stats:
       return out
 
 
-    sty = (bdf.style.format({"Результат ставки": lambda x: f"{x:+.2f}"}).apply(bet_style, axis=1))
+    sty = (bdf.style.format({"Результат ставки": lambda x: "—" if pd.isna(x) else f"{x:+.2f}"})
+           .apply(bet_style, axis=1))
     st.dataframe(sty, use_container_width=True, hide_index=True, height=420)
     st.download_button("⬇ Экспорт ставок CSV", bdf.to_csv(index=False).encode("utf-8-sig"),
                        export_name, "text/csv")
@@ -1495,9 +1501,9 @@ with tab_stats:
       st.info("Пока нет рассчитанных ставок. Результаты появятся после финиша матчей, по которым "
               "заранее зафиксированы прогноз и линия (край > 4.5 п.п., вероятность ≥ 45%).")
     else:
-      st.info(f"Пока нет рассчитанных ставок по голам в большинстве. Учитываются только матчи "
-              f"с {PP_STATS_START:%d.%m.%Y} и новее, у которых до старта введён коэффициент БК "
-              f"в колонке «Коэффициент» на value-доске. Ничья по большинству = проигрыш.")
+      st.info(f"Сегодня ({today_str}) ещё нет завершённых матчей с введённым коэффициентом по голам "
+              "в большинстве. Впиши коэффициент в колонку «Коэффициент» на value-доске до старта — "
+              "после финиша матч появится здесь. Старые матчи в этот расчёт не попадают.")
 
 with tab_live:
   st.caption("Интерактивный 2D-трекер: табло с PP и счётом по периодам, площадка, таймеры удалений "
