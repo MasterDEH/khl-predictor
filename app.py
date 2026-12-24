@@ -1165,7 +1165,7 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
     win = (side == "home" and home_won) or (side == "away" and not home_won)
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": score_label(r),
-                "side": side, "odds": odds_val, "edge": edge * 100,
+                "side": side, "odds": odds_val, "edge": edge,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
                 "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
   return out
