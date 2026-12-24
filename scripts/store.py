@@ -1,4 +1,5 @@
-# scripts/store.py — общее хранилище ручных коэффициентов и зафиксированных сторон ставок.
+# scripts/store.py — общее хранилище: ручные коэффициенты, фиксация стороны PP-ставки, журнал прогнозов.
+# На Cloud общее хранилище = файлы в GitHub-репозитории; локально без secrets — CSV на диске.
 import base64
 import io
 from pathlib import Path
@@ -8,8 +9,11 @@ import requests
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
-MANUAL = ROOT / "data" / "processed" / "manual_odds.csv"
+PROC = ROOT / "data" / "processed"
+MANUAL = PROC / "manual_odds.csv"
+JOURNAL = PROC / "pred_journal.csv"
 FIELDS = ("ml_home", "ml_away", "pp_home", "pp_away", "pp_side", "pp_prob")
+JFIELDS = ("p_h", "p_a", "oh", "od", "oa", "mh", "ma")
 API = "https://api.github.com"
 
 
@@ -33,7 +37,7 @@ def _side(v):
   return s if s in ("home", "away") else None
 
 
-def _parse(text):
+def _parse_manual(text):
   if not text or not text.strip():
     return {}
   df = pd.read_csv(io.StringIO(text))
@@ -47,9 +51,24 @@ def _parse(text):
   return out
 
 
-def _serialize(rows):
+def _serialize_manual(rows):
   recs = [{"game_id": g, **{k: f.get(k) for k in FIELDS}} for g, f in rows.items()]
   return pd.DataFrame(recs, columns=["game_id", *FIELDS]).to_csv(index=False)
+
+
+def _parse_journal(text):
+  if not text or not text.strip():
+    return {}
+  df = pd.read_csv(io.StringIO(text))
+  out = {}
+  for _, r in df.iterrows():
+    out[int(r["game_id"])] = {k: _f(r.get(k)) for k in JFIELDS}
+  return out
+
+
+def _serialize_journal(rows):
+  recs = [{"game_id": g, **{k: v.get(k) for k in JFIELDS}} for g, v in rows.items()]
+  return pd.DataFrame(recs, columns=["game_id", *JFIELDS]).to_csv(index=False)
 
 
 def _gh_get(token, repo, branch, path):
@@ -91,18 +110,38 @@ def _gh_write(token, repo, branch, path, content, message):
   return False, "конфликт версий файла"
 
 
-def load_manual():
+def _read_shared(path, gh_key, parser):
   gh = _gh()
-  rows = {}
   if gh:
     try:
       text, _ = _gh_read(gh["token"], gh["repo"], gh.get("branch", "main"),
-                         gh.get("path", "data/processed/manual_odds.csv"))
-      rows = _parse(text)
-    except Exception as e:
-      st.warning(f"Не удалось прочитать линии из GitHub: {e}")
-  elif MANUAL.exists():
-    rows = _parse(MANUAL.read_text(encoding="utf-8-sig"))
+                         gh.get(gh_key, str(path.relative_to(ROOT))))
+      return parser(text)
+    except Exception:
+      return {}
+  if path.exists():
+    return parser(path.read_text(encoding="utf-8-sig"))
+  return {}
+
+
+def _write_shared(path, gh_key, content, message, overlay_key, gid, val):
+  gh = _gh()
+  if gh:
+    ok, msg = _gh_write(gh["token"], gh["repo"], gh.get("branch", "main"),
+                        gh.get(gh_key, str(path.relative_to(ROOT))), content, message)
+    if ok:
+      st.session_state.get(overlay_key, {}).pop(gid, None)
+      return True
+    st.session_state.setdefault(overlay_key, {})[gid] = val
+    st.error(f"GitHub не принял сохранение: {msg}. Применено только для текущей сессии.")
+    return False
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(content, encoding="utf-8-sig")
+  return True
+
+
+def load_manual():
+  rows = _read_shared(MANUAL, "path", _parse_manual)
   rows.update(st.session_state.get("manual_overlay", {}))
   return rows
 
@@ -110,21 +149,35 @@ def load_manual():
 def save_manual(gid, fields):
   rows = load_manual()
   rows[gid] = {**rows.get(gid, {}), **fields}
+  return _write_shared(MANUAL, "path", _serialize_manual(rows),
+                       f"manual odds: game {gid}", "manual_overlay", gid, rows[gid])
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_journal():
+  return _read_shared(JOURNAL, "journal_path", _parse_journal)
+
+
+def save_journal(new_rows):
+  """new_rows: список dict(game_id, p_h, p_a, oh, od, oa, mh, ma).
+  Храним ПЕРВЫЙ предматчевый снимок на матч — история не должна переписываться."""
+  rows = load_journal()
+  added = [r for r in new_rows if int(r["game_id"]) not in rows]
+  if not added:
+    return True
+  for r in added:
+    rows[int(r["game_id"])] = {k: r.get(k) for k in JFIELDS}
+  content = _serialize_journal(rows)
   gh = _gh()
   if gh:
     ok, msg = _gh_write(gh["token"], gh["repo"], gh.get("branch", "main"),
-                        gh.get("path", "data/processed/manual_odds.csv"),
-                        _serialize(rows), f"manual odds: game {gid}")
-    if ok:
-      st.session_state.get("manual_overlay", {}).pop(gid, None)
-      return True
-    st.session_state.setdefault("manual_overlay", {})[gid] = rows[gid]
-    st.error(f"GitHub не принял сохранение: {msg}. Значение применено только для текущей сессии.")
-    return False
-  MANUAL.parent.mkdir(parents=True, exist_ok=True)
-  MANUAL.write_text(_serialize(rows), encoding="utf-8-sig")
+                        gh.get("journal_path", "data/processed/pred_journal.csv"),
+                        content, f"pred journal: +{len(added)}")
+    load_journal.clear()
+    if not ok:
+      st.warning(f"Журнал прогнозов не сохранён в GitHub: {msg}")
+    return ok
+  JOURNAL.parent.mkdir(parents=True, exist_ok=True)
+  JOURNAL.write_text(content, encoding="utf-8-sig")
+  load_journal.clear()
   return True
-
-
-def load_journal():
-  return {}
