@@ -42,9 +42,9 @@ STAKE = 10.0
 EDGE_MIN = 4.5
 PROB_MIN = 45.0
 ARCHIVE_EDGE = 0.0
-PP_PROB_MIN = 0.60      # подтверждённый порог уверенности для голов в большинстве
-PP_BE_LOSS = 2.75       # безубыточный кэф при «ничья = проигрыш»
-PP_BE_REFUND = 1.43     # безубыточный кэф при «ничья = возврат»
+PP_PROB_MIN = 0.60
+PP_BE_LOSS = 2.75
+PP_BE_REFUND = 1.43
 POSS_HOME = "#22c55e"
 POSS_AWAY = "#ef4444"
 CLOCK_ANCHOR = {}
@@ -228,8 +228,21 @@ def team_color(name):
   return ["#22d3ee", "#e879f9", "#f59e0b", "#22c55e", "#60a5fa", "#a3e635"][h % 6]
 
 
+def live_items(obj, key):
+  """API отдаёт ленту то массивом, то объектом с items — приводим к списку словарей."""
+  if not isinstance(obj, dict):
+    return []
+  items = obj.get(key)
+  if isinstance(items, dict):
+    items = (items.get("items") or items.get(key) or items.get("events")
+             or items.get("data") or items.get("list") or [])
+  if not isinstance(items, list):
+    return []
+  return [x for x in items if isinstance(x, dict)]
+
+
 def parse_clock(ts):
-  """Преобразует MM:SS в секунды; служебные строки вроде «- мин» игнорирует."""
+  """MM:SS в секунды; служебные строки вроде «- мин» игнорируются."""
   if isinstance(ts, str):
     m = re.search(r"(?<!\d)(\d{1,3}):(\d{2})(?!\d)", ts.strip())
     if m:
@@ -238,32 +251,38 @@ def parse_clock(ts):
   return None
 
 
-def clock_sec(obj):
-  if not isinstance(obj, dict):
+def event_time_sec(e):
+  """Абсолютное время события: строковые MM:SS, числовые секунды, минуты."""
+  if not isinstance(e, dict):
     return None
-  for k in ("time_s", "time", "game_time", "clock", "period_time", "match_time",
-            "timer", "game_clock", "current_time"):
-    value = obj.get(k)
-    parsed = parse_clock(value)
+  for k in ("time_s", "time_str", "time", "game_time", "period_time", "match_time",
+            "clock", "timer", "game_clock", "current_time"):
+    v = e.get(k)
+    parsed = parse_clock(v)
     if parsed is not None:
       return parsed
-    if k in ("time", "game_time", "period_time", "match_time", "game_clock", "current_time") \
-        and isinstance(value, (int, float)) and value >= 0:
-      return int(value)
-  for k in ("seconds", "sec", "second", "elapsed"):
-    v = obj.get(k)
-    if isinstance(v, (int, float)) and v >= 0:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
       return int(v)
+  for k in ("seconds", "sec", "second", "elapsed"):
+    v = e.get(k)
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+      return int(v)
+  for k in ("minute", "min"):
+    v = e.get(k)
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+      return int(v) * 60
   return None
 
 
+def clock_sec(obj):
+  return event_time_sec(obj)
+
+
 def current_game_sec(ev, lb=None):
-  """Возвращает абсолютное игровое время из таймера или свежих событий API."""
+  """Абсолютное игровое время: таймер API, затем самое свежее событие ленты, затем голы."""
   if not isinstance(ev, dict):
     return None
-  sources = [ev]
-  if isinstance(lb, dict):
-    sources.append(lb)
+  sources = [ev] + ([lb] if isinstance(lb, dict) else [])
   for obj in sources:
     for key in ("game_time_seconds", "current_time_seconds", "elapsed_seconds",
                 "match_seconds", "game_seconds", "elapsed_time_seconds"):
@@ -285,28 +304,17 @@ def current_game_sec(ev, lb=None):
       if parsed is not None:
         return parsed
   timed = []
-  for event in (ev.get("text_events") or []):
-    if not isinstance(event, dict):
-      continue
+  for event in live_items(ev, "text_events"):
     typ = str(event.get("type") or "").lower()
     if typ in ("state", "info"):
       continue
-    value = event.get("seconds")
-    if isinstance(value, (int, float)) and value >= 0:
-      timed.append(int(value))
-    else:
-      parsed = parse_clock(event.get("time_s"))
-      if parsed is not None:
-        timed.append(parsed)
-  for goal in (ev.get("goals") or []):
-    if isinstance(goal, dict):
-      value = goal.get("time")
-      if isinstance(value, (int, float)) and value >= 0:
-        timed.append(int(value))
-      else:
-        parsed = parse_clock(goal.get("time_s"))
-        if parsed is not None:
-          timed.append(parsed)
+    sec = event_time_sec(event)
+    if sec is not None:
+      timed.append(sec)
+  for goal in live_items(ev, "goals"):
+    sec = event_time_sec(goal)
+    if sec is not None:
+      timed.append(sec)
   if timed:
     return max(timed)
   if isinstance(lb, dict):
@@ -322,13 +330,12 @@ def current_game_sec(ev, lb=None):
 
 
 def ev_period(ev):
-  """Определяет период по свежему маркеру ленты, времени и полю API."""
+  """Период по свежему маркеру ленты, накопленному времени и полю API."""
   if not isinstance(ev, dict):
     return None
-  states = [e for e in (ev.get("text_events") or [])
-            if isinstance(e, dict) and str(e.get("type") or "").lower() == "state"]
-  states.sort(key=lambda e: (e.get("seconds") if isinstance(e.get("seconds"), (int, float)) else -1),
-              reverse=True)
+  states = [e for e in live_items(ev, "text_events")
+            if str(e.get("type") or "").lower() == "state"]
+  states.sort(key=lambda e: (event_time_sec(e) if event_time_sec(e) is not None else -1), reverse=True)
   for event in states:
     text = str(event.get("text") or "").lower()
     m = re.search(r"(?:начало|окончание)\s+(1|2|3|4|5)\s*[-–]?\s*(?:го)?\s*периода", text)
@@ -356,9 +363,8 @@ def ev_period(ev):
   if raw_period is not None:
     return raw_period
   for event in states:
-    ep = event.get("period")
     try:
-      ep = int(ep)
+      ep = int(event.get("period"))
       if ep in (1, 2, 3, 4, 5):
         return ep
     except (TypeError, ValueError):
@@ -367,9 +373,9 @@ def ev_period(ev):
 
 
 def latest_state_text(ev):
-  states = [e for e in (ev.get("text_events") or [])
-            if isinstance(e, dict) and str(e.get("type") or "").lower() == "state"]
-  states.sort(key=lambda e: e.get("seconds") if isinstance(e.get("seconds"), (int, float)) else -1)
+  states = [e for e in live_items(ev, "text_events")
+            if str(e.get("type") or "").lower() == "state"]
+  states.sort(key=lambda e: (event_time_sec(e) if event_time_sec(e) is not None else -1))
   return str(states[-1].get("text") or "").lower() if states else ""
 
 
@@ -439,109 +445,122 @@ def period_label(ev, lb=None, kr=None, gid=None):
 
 
 def build_goals(ev, home, away):
-  """Собирает голы из goals[] и play-by-play; устойчив к разным схемам API."""
-  if isinstance(ev, dict) and isinstance(ev.get("event"), dict):
+  """Один гол = один накопленный счёт. goals[] — основной источник, лента уточняет время."""
+  if not isinstance(ev, dict):
+    return [], []
+  if isinstance(ev.get("event"), dict):
     ev = ev["event"]
-  candidates, seen = [], set()
+  merged = {}
 
-  def add_goal(score, sec, period, scorer="?", team_hint="", team_id=None):
-    if isinstance(score, dict):
-      score = score.get("value") or score.get("score")
-    score = str(score or "").strip()
-    match = re.search(r"(?<!\d)(\d+)\s*:\s*(\d+)(?!\d)", score)
-    if not match:
-      return
-    score = f"{int(match.group(1))}:{int(match.group(2))}"
-    try:
-      sec = int(float(sec)) if sec is not None else None
-    except (TypeError, ValueError):
-      sec = None
-    try:
-      period = int(period) if period is not None else None
-    except (TypeError, ValueError):
-      period = None
-    key = (score, sec)
-    if key in seen:
-      return
-    seen.add(key)
-    candidates.append({"score": score, "h": int(match.group(1)), "a": int(match.group(2)),
-                       "sec": sec, "period": period, "scorer": str(scorer or "?").strip(),
-                       "team_hint": str(team_hint or ""), "team_id": team_id})
+  def norm_score(value):
+    if isinstance(value, dict):
+      value = value.get("value") or value.get("score")
+    m = re.search(r"(?<!\d)(\d+)\s*:\s*(\d+)(?!\d)", str(value or ""))
+    if not m:
+      return None, None, None
+    h, a = int(m.group(1)), int(m.group(2))
+    return f"{h}:{a}", h, a
 
-  raw_goals = ev.get("goals") or []
-  if isinstance(raw_goals, dict):
-    raw_goals = raw_goals.get("items") or raw_goals.get("goals") or []
-  for goal in raw_goals if isinstance(raw_goals, list) else []:
-    if not isinstance(goal, dict):
+  def put(score, h, a, sec, period, name, hint, tid, prio):
+    cur = merged.get(score)
+    if cur is None:
+      merged[score] = {"score": score, "h": h, "a": a, "sec": sec, "period": period,
+                       "name": (name or "?").strip() or "?", "hint": hint or "",
+                       "tid": tid, "prio": prio}
+      return
+    if prio < cur["prio"]:
+      cur["prio"] = prio
+      if sec is not None:
+        cur["sec"] = sec
+      if period is not None:
+        cur["period"] = period
+      if name and name != "?":
+        cur["name"] = name
+      if tid is not None:
+        cur["tid"] = tid
+      if hint:
+        cur["hint"] = hint
+    else:
+      if cur["sec"] is None and sec is not None:
+        cur["sec"] = sec
+      if cur["period"] is None and period is not None:
+        cur["period"] = period
+      if cur["name"] == "?" and name and name != "?":
+        cur["name"] = name
+      if cur["tid"] is None and tid is not None:
+        cur["tid"] = tid
+      if not cur["hint"] and hint:
+        cur["hint"] = hint
+
+  for goal in live_items(ev, "goals"):
+    score, h, a = norm_score(goal.get("score") or goal.get("current_score") or goal.get("sscore"))
+    if not score:
       continue
     author = goal.get("author") or goal.get("player") or {}
-    if not isinstance(author, dict):
-      author = {"name": author}
-    sec = goal.get("time")
-    if not isinstance(sec, (int, float)):
-      sec = parse_clock(goal.get("time_s") or goal.get("time_str"))
-    add_goal(goal.get("score") or goal.get("current_score") or goal.get("sscore"),
-             sec, goal.get("period") or goal.get("period_number"),
-             author.get("name") or goal.get("scorer") or goal.get("player_name") or "?",
-             goal.get("team_name") or "", author.get("team_id") or goal.get("team_id"))
+    name = author.get("name") if isinstance(author, dict) else author
+    name = name or goal.get("scorer") or goal.get("player_name")
+    tid = (author.get("team_id") if isinstance(author, dict) else None) or goal.get("team_id")
+    try:
+      period = int(goal.get("period") or goal.get("period_number"))
+    except (TypeError, ValueError):
+      period = None
+    put(score, h, a, event_time_sec(goal), period, name,
+        goal.get("team_name") or "", tid, 0)
 
-  raw_events = ev.get("text_events") or ev.get("events") or []
-  if isinstance(raw_events, dict):
-    raw_events = raw_events.get("items") or raw_events.get("events") or []
-  for event in raw_events if isinstance(raw_events, list) else []:
-    if not isinstance(event, dict):
-      continue
+  for event in live_items(ev, "text_events"):
     txt = str(event.get("text") or event.get("description") or "")
-    typ = str(event.get("type") or event.get("event_type") or "").lower()
     low = txt.lower()
-    if typ not in ("goal", "гол", "score") and not any(x in low for x in
-                                                       ("изменение счета", "забрасывает", "забросил", "забивает", "гол.")):
+    typ = str(event.get("type") or event.get("event_type") or "").lower()
+    if typ not in ("goal", "гол", "score") and not any(
+        x in low for x in ("изменение счета", "изменение счёта", "забрасывает", "забросил", "забивает", "гол.")):
       continue
-    score = event.get("score") or event.get("current_score")
+    score, h, a = norm_score(event.get("score") or event.get("current_score"))
     if not score:
-      m = re.search(r"(?<!\d)(\d+)\s*:\s*(\d+)(?!\d)", txt)
-      score = f"{m.group(1)}:{m.group(2)}" if m else None
+      score, h, a = norm_score(txt)
+    if not score:
+      continue
     author = event.get("author") or event.get("player") or {}
     if isinstance(author, dict):
-      scorer = author.get("name") or "?"
-      team_id = author.get("team_id")
+      name, tid = author.get("name"), author.get("team_id")
     else:
-      scorer, team_id = str(author or "?"), event.get("team_id")
-    if scorer == "?":
+      name, tid = (str(author) if author else None), event.get("team_id")
+    if not name or name == "?":
       m = re.search(r"\d+\s*:\s*\d+\.\s*(?:№?\d+[.]\s*)?([^.(]+)", txt)
       if m:
-        scorer = m.group(1).strip(" .")
-    sec = event.get("seconds")
-    if not isinstance(sec, (int, float)):
-      sec = parse_clock(event.get("time_s") or event.get("time"))
-    add_goal(score, sec, event.get("period") or event.get("period_number"), scorer, txt, team_id)
+        name = m.group(1).strip(" .")
+    try:
+      period = int(event.get("period") or event.get("period_number"))
+    except (TypeError, ValueError):
+      period = None
+    put(score, h, a, event_time_sec(event), period, name, txt, tid, 1)
 
-  candidates.sort(key=lambda x: (x["sec"] is None, x["sec"] if x["sec"] is not None else 10 ** 12))
+  ordered = sorted(merged.values(), key=lambda x: (x["h"] + x["a"], x["h"]))
   goals, period_scores, prev = [], {}, (0, 0)
-  for item in candidates:
-    h, a = item["h"], item["a"]
-    if h > prev[0]:
+  ta_id = (ev.get("team_a") or {}).get("id")
+  tb_id = (ev.get("team_b") or {}).get("id")
+  for item in ordered:
+    h, a, sec, per = item["h"], item["a"], item["sec"], item["period"]
+    if h > prev[0] and a == prev[1]:
       team = home
-    elif a > prev[1]:
+    elif a > prev[1] and h == prev[0]:
       team = away
-    elif item["team_hint"] and home.lower() in item["team_hint"].lower():
+    elif item["tid"] is not None and str(item["tid"]) == str(ta_id):
       team = home
-    elif item["team_hint"] and away.lower() in item["team_hint"].lower():
+    elif item["tid"] is not None and str(item["tid"]) == str(tb_id):
       team = away
-    elif item["team_id"] is not None:
-      ta_id = (ev.get("team_a") or {}).get("id")
-      tb_id = (ev.get("team_b") or {}).get("id")
-      team = home if str(item["team_id"]) == str(ta_id) else (away if str(item["team_id"]) == str(tb_id) else "?")
+    elif item["hint"] and home.lower() in item["hint"].lower():
+      team = home
+    elif item["hint"] and away.lower() in item["hint"].lower():
+      team = away
     else:
       team = "?"
-    per, sec = item["period"], item["sec"]
     if per not in (1, 2, 3, 4, 5) and sec is not None:
       per = min(5, sec // 1200 + 1) if sec < 3600 else min(5, 4 + (sec - 3600) // 300 + 1)
     minute = None
     if sec is not None:
       base = (per - 1) * 1200 if per in (1, 2, 3) else (3600 + (per - 4) * 300 if per in (4, 5) else 0)
       minute = max(1, (max(0, sec - base) - 1) // 60 + 1)
-    goals.append({"min": minute, "period": per, "name": item["scorer"], "team": team, "score": item["score"]})
+    goals.append({"min": minute, "period": per, "name": item["name"], "team": team, "score": item["score"]})
     if per in (1, 2, 3):
       row = period_scores.setdefault(per, [0, 0])
       row[0] += max(0, h - prev[0])
@@ -549,7 +568,7 @@ def build_goals(ev, home, away):
     prev = (h, a)
   current = ev_period(ev)
   if current not in (1, 2, 3):
-    current = max(period_scores) if period_scores else (max((g.get("period") or 1 for g in goals), default=1))
+    current = max(period_scores) if period_scores else max((g["period"] or 1 for g in goals), default=1)
   period_lines = [f"{period_scores.get(p, [0, 0])[0]}:{period_scores.get(p, [0, 0])[1]}"
                   for p in range(1, min(current, 3) + 1)]
   return goals, period_lines
@@ -586,14 +605,14 @@ def tracker_payload(ev, home, away, ta, tb, lb, kr, gid):
   if lb.get("score_h") is not None:
     sh, sa = lb["score_h"], lb["score_a"]
   pens = []
-  for v in (ev.get("violations") or []):
-    start = clock_sec(v)
+  for v in live_items(ev, "violations"):
+    start = event_time_sec(v)
     mins = v.get("minutes") or v.get("duration_minutes") or v.get("duration") or 2
     try:
       total = int(mins) * 60
     except (TypeError, ValueError):
       total = 120
-    if start is None or clock is None:
+    if start is None or clock is None or start > clock:
       continue
     remain = total - (clock - start)
     if remain <= 0:
@@ -611,8 +630,8 @@ def tracker_payload(ev, home, away, ta, tb, lb, kr, gid):
   pp_home = n_away_pen > n_home_pen
   pp_away = n_home_pen > n_away_pen
   events, weight = [], {"home": 0, "away": 0}
-  for e in (ev.get("text_events") or []):
-    t = clock_sec(e)
+  for e in live_items(ev, "text_events"):
+    t = event_time_sec(e)
     if t is None:
       continue
     txt = str(e.get("text") or "")
@@ -813,9 +832,8 @@ def goals_html(m):
 
 @st.cache_data(ttl=20, show_spinner=False)
 def webcaster_event_rows(season):
-  """Возвращает события сезона из расписания Webcaster, сохраняя оба ID."""
-  result = []
-  seen = set()
+  """События сезона из расписания Webcaster с обоими ID."""
+  result, seen = [], set()
   for page in range(1, 41):
     try:
       response = requests.get(BASE_API + "/events_v2.json",
@@ -851,7 +869,6 @@ def webcaster_event_rows(season):
 
 @st.cache_data(ttl=300, show_spinner=False)
 def webcaster_event_index(season):
-  """Индекс KHL match_id -> Webcaster event.id для event_v2 endpoint."""
   index = {}
   for event in webcaster_event_rows(season):
     try:
@@ -865,7 +882,6 @@ def webcaster_event_index(season):
 
 
 def fetch_webcaster_event(event_id):
-  """Получает подробности матча по Webcaster event.id."""
   try:
     response = requests.get(BASE_API + "/event_v2.json",
                             params={"id": int(event_id), "locale": "ru"},
@@ -881,7 +897,6 @@ def fetch_webcaster_event(event_id):
 
 
 def event_is_live(ev):
-  """Определяет активный матч по статусу или номеру текущего периода."""
   if not isinstance(ev, dict):
     return False
   state = " ".join(str(ev.get(k) or "") for k in
@@ -914,7 +929,6 @@ def _event_start_seconds(ev):
 
 
 def fetch_event(gid):
-  """Принимает KHL game_id; event_v2 требует Webcaster event.id."""
   try:
     gid = int(gid)
   except (TypeError, ValueError):
@@ -977,7 +991,7 @@ def recent_finish_updates():
 
 @st.cache_data(ttl=10, show_spinner=False)
 def poll_live():
-  """Ищет live-матчи сначала в актуальном API-расписании, затем в локальном CSV."""
+  """Live-матчи: актуальное API-расписание, затем локальный CSV. Подробности — всегда event_v2."""
   try:
     now = datetime.now(timezone.utc)
     season = now.year if now.month >= 7 else now.year - 1
@@ -1010,8 +1024,7 @@ def poll_live():
               eid = int(r.game_id)
             candidates[eid] = ev
     lb_rows = liveball_rows()
-    matches = []
-    seen_games = set()
+    matches, seen_games = [], set()
     for event_id, row in candidates.items():
       detail = fetch_webcaster_event(event_id)
       ev = {**row, **detail} if isinstance(detail, dict) and detail else row
@@ -1036,10 +1049,8 @@ def poll_live():
           CLOCK_ANCHOR[gid] = (absolute_sec, time.time())
       payload = tracker_payload(ev, home, away, ta, tb, lb, kr, gid)
       payload["period_scores"] = ps
-      matches.append({
-          "gid": gid, "home": home, "away": away,
-          "goals": goals, "period_scores": ps, "tracker": payload,
-      })
+      matches.append({"gid": gid, "home": home, "away": away,
+                      "goals": goals, "period_scores": ps, "tracker": payload})
     return {"matches": matches}
   except Exception as exc:
     return {"matches": [], "error": str(exc)}
@@ -1048,8 +1059,7 @@ def poll_live():
 @st.cache_data(ttl=120, show_spinner=False)
 def prob_sources():
   src = {}
-  jr = load_journal()
-  for gid, v in jr.items():
+  for gid, v in load_journal().items():
     if v.get("p_h") is not None:
       src[gid] = (float(v["p_h"]), float(v["p_a"] if v.get("p_a") is not None else 1 - v["p_h"]))
   pr = read_csv(PRED, ["date"])
@@ -1071,7 +1081,6 @@ def prob_sources():
 
 @st.cache_data(ttl=120, show_spinner=False)
 def pp_prob_sources():
-  """Вероятность «забьёт больше в большинстве» для хозяев."""
   src = {}
   pr = read_csv(PRED, ["date"])
   if not pr.empty and "prob_pp_home_win" in pr.columns:
@@ -1093,7 +1102,6 @@ def pp_prob_sources():
 
 @st.cache_data(ttl=300, show_spinner=False)
 def pp_goals_map():
-  """Счёт по голам в большинстве на матч: {game_id: (home_pp, away_pp)}."""
   if not TGS.exists():
     return {}
   t = pd.read_csv(TGS)
@@ -1169,14 +1177,14 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
     win = (side == "home" and home_won) or (side == "away" and not home_won)
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": score_label(r),
-                "side": side, "odds": odds_val, "edge": edge * 100,
+                "side": side, "odds": odds_val, "edge": edge,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
                 "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
   return out
 
 
 def settled_pp_bets(games_eff):
-  """Голы в большинстве: ставим на фаворита модели при уверенности >= PP_PROB_MIN.
+  """Голы в большинстве: фаворит модели при уверенности >= PP_PROB_MIN.
   Только матчи, стартовавшие сегодня или позже, и только с введённым коэффициентом.
   Ничья по голам в большинстве считается проигрышем."""
   probs = pp_prob_sources()
@@ -1186,8 +1194,7 @@ def settled_pp_bets(games_eff):
   out = []
   fin = games_eff[games_eff["state"] == "finished"]
   for r in fin.itertuples(index=False):
-    started = pd.to_datetime(r.start_at_utc).date()
-    if started < today:
+    if pd.to_datetime(r.start_at_utc).date() < today:
       continue
     gid = int(r.game_id)
     p = probs.get(gid)
@@ -1204,10 +1211,9 @@ def settled_pp_bets(games_eff):
       continue
     h, a = sc
     win = (h > a) if side == "home" else (a > h)
-    edge = (ps - 1.0 / odds_val) * 100
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": f"{h}:{a}",
-                "side": side, "odds": float(odds_val), "edge": edge,
+                "side": side, "odds": float(odds_val), "edge": (ps - 1.0 / odds_val) * 100,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
                 "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
   return out
@@ -1316,8 +1322,7 @@ with tab_board:
     man = manual.get(gid, {})
     v = row_value(r.prob_home_win, r.prob_away_win, getattr(r, "prob_pp_home_win", None),
                   (oh_raw, od_raw, oa_raw), man, K_OT, thr / 100)
-    eh = v["edge_home"]
-    ea = v["edge_away"]
+    eh, ea = v["edge_home"], v["edge_away"]
     eh_pp = eh * 100 if eh is not None else None
     ea_pp = ea * 100 if ea is not None else None
     oh, oa = v["ml_odds"]["home"], v["ml_odds"]["away"]
@@ -1394,14 +1399,12 @@ with tab_board:
   for i in range(len(view)):
     upd = {}
     for col, field in (("ML П1", "ml_home"), ("ML П2", "ml_away")):
-      old = disp[col].iloc[i]
-      new = edited[col].iloc[i]
+      old, new = disp[col].iloc[i], edited[col].iloc[i]
       old_v = None if pd.isna(old) else float(old)
       new_v = None if pd.isna(new) else float(new)
       if old_v != new_v:
         upd[field] = new_v if (new_v is not None and new_v > 1) else None
-    old = disp["Коэффициент"].iloc[i]
-    new = edited["Коэффициент"].iloc[i]
+    old, new = disp["Коэффициент"].iloc[i], edited["Коэффициент"].iloc[i]
     old_v = None if pd.isna(old) else float(old)
     new_v = None if pd.isna(new) else float(new)
     if old_v != new_v and pp_sides[i]:
@@ -1432,9 +1435,7 @@ with tab_stats:
         f'(из журнала прогнозов или сохранённой линии). Метки архива сюда не попадают.</div>',
         unsafe_allow_html=True)
     bets = settled_bets(games, odds, EDGE_MIN, PROB_MIN) if not games.empty else []
-    cols = BET_COLS
-    score_head = "Счёт"
-    export_name = "khl_bets.csv"
+    cols, score_head, export_name = BET_COLS, "Счёт", "khl_bets.csv"
   else:
     st.markdown(
         f'<div class="note">Голы в большинстве: ставка {STAKE:.0f} ₽ на фаворита модели '
@@ -1450,9 +1451,7 @@ with tab_stats:
         f'проверь правило расчёта ничьей в росписи.</div>',
         unsafe_allow_html=True)
     bets = settled_pp_bets(games) if not games.empty else []
-    cols = PP_COLS
-    score_head = "Счёт (PP)"
-    export_name = "khl_bets_pp.csv"
+    cols, score_head, export_name = PP_COLS, "Счёт (PP)", "khl_bets_pp.csv"
 
   bets.sort(key=lambda b: b["date"], reverse=True)
   money = [b for b in bets if b.get("profit") is not None]
@@ -1630,16 +1629,16 @@ with tab_match:
 
         st.markdown("#### 📜 Текстовая трансляция")
         feed = pbp[pbp["game_id"] == gid].sort_values("index") if not pbp.empty else pd.DataFrame()
-        if feed.empty and ev.get("text_events"):
-          feed = pd.DataFrame(ev["text_events"])
+        if feed.empty and live_items(ev, "text_events"):
+          feed = pd.DataFrame(live_items(ev, "text_events"))
           feed["index"] = range(1, len(feed) + 1)
         if feed.empty:
           st.info("Лента пуста для этого матча.")
         else:
           goal_clips = [((g.get("quote") or {}), f"Гол {g.get('score', '')} · {(g.get('author') or {}).get('name', '')}")
-                        for g in (src.get("goals") or ev.get("goals") or [])]
+                        for g in (live_items(src, "goals") or live_items(ev, "goals"))]
           pen_clips = [((p.get("quote") or {}), f"Удаление · {(p.get('violator') or {}).get('name', '')}")
-                       for p in (src.get("violations") or ev.get("violations") or [])]
+                       for p in (live_items(src, "violations") or live_items(ev, "violations"))]
           gi = pi = 0
           clips = []
           rows_feed = []
