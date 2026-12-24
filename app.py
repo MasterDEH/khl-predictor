@@ -42,6 +42,9 @@ STAKE = 10.0
 EDGE_MIN = 4.5
 PROB_MIN = 45.0
 ARCHIVE_EDGE = 0.0
+PP_PROB_MIN = 0.60      # подтверждённый порог уверенности для голов в большинстве
+PP_BE_LOSS = 2.75       # безубыточный кэф при «ничья = проигрыш»
+PP_BE_REFUND = 1.43     # безубыточный кэф при «ничья = возврат»
 POSS_HOME = "#22c55e"
 POSS_AWAY = "#ef4444"
 CLOCK_ANCHOR = {}
@@ -1106,16 +1109,17 @@ def pp_goals_map():
 
   gid = pick(t.columns, ["game_id", "match_id", "id"])
   tname = pick(t.columns, ["team_name", "team", "name"])
-  ppcol = pick(t.columns, ["pp_goals", "pp_gf", "power_play_goals", "pp_goals_for",
-                           "goals_pp", "ppg", "pp_goals_scored"])
+  ppcol = pick(t.columns, ["goals_pp", "pp_goals", "pp_gf", "power_play_goals",
+                           "pp_goals_for", "ppg", "pp_goals_scored"])
   if not (gid and tname and ppcol):
     return {}
   if gid != "game_id":
     t = t.rename(columns={gid: "game_id"})
   t = t.merge(g[["game_id", "home_team", "away_team"]], on="game_id", how="inner")
   t["is_home"] = t[tname] == t["home_team"]
-  hp = t[t["is_home"]].groupby("game_id")[ppcol].sum()
-  ap = t[~t["is_home"]].groupby("game_id")[ppcol].sum()
+  t["pp"] = pd.to_numeric(t[ppcol], errors="coerce").fillna(0)
+  hp = t[t["is_home"]].groupby("game_id")["pp"].sum()
+  ap = t[~t["is_home"]].groupby("game_id")["pp"].sum()
   return {int(k): (int(hp[k]), int(ap[k])) for k in hp.index.intersection(ap.index)}
 
 
@@ -1165,15 +1169,15 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
     win = (side == "home" and home_won) or (side == "away" and not home_won)
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": score_label(r),
-                "side": side, "odds": odds_val, "edge": edge,
+                "side": side, "odds": odds_val, "edge": edge * 100,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
                 "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
   return out
 
 
 def settled_pp_bets(games_eff):
-  """Голы в большинстве: без фильтров по краю/вероятности — ставим на фаворита модели.
-  Учитываем ТОЛЬКО матчи, стартовавшие сегодня или позже, и ТОЛЬКО те, где введён коэффициент.
+  """Голы в большинстве: ставим на фаворита модели при уверенности >= PP_PROB_MIN.
+  Только матчи, стартовавшие сегодня или позже, и только с введённым коэффициентом.
   Ничья по голам в большинстве считается проигрышем."""
   probs = pp_prob_sources()
   scores = pp_goals_map()
@@ -1192,6 +1196,8 @@ def settled_pp_bets(games_eff):
       continue
     side = "home" if p >= 0.5 else "away"
     ps = p if side == "home" else 1.0 - p
+    if ps < PP_PROB_MIN:
+      continue
     m = man.get(gid, {})
     odds_val = m.get("pp_home") if side == "home" else m.get("pp_away")
     if not (isinstance(odds_val, (int, float)) and pd.notna(odds_val) and odds_val > 1):
@@ -1341,6 +1347,8 @@ with tab_board:
       pp_side = "home" if p_pp >= 0.5 else "away"
       pp_prob = float(p_pp) if pp_side == "home" else 1.0 - float(p_pp)
       pp_text = f"{'П1' if pp_side == 'home' else 'П2'} - {pp_prob:.0%}"
+      if pp_prob < PP_PROB_MIN:
+        pp_text += " · пропуск"
       pp_odds = man.get("pp_home") if pp_side == "home" else man.get("pp_away")
     else:
       pp_side, pp_text, pp_odds = None, "—", None
@@ -1375,7 +1383,8 @@ with tab_board:
           "ML П2": st.column_config.NumberColumn("ML П2", format="%.2f", step=0.05,
                                                  min_value=1.0, max_value=99.0),
           "Голы в большинстве": st.column_config.TextColumn(
-              "Голы в большинстве", help="Фаворит модели и его вероятность — без фильтров, на каждый матч"),
+              "Голы в большинстве",
+              help=f"Фаворит модели и его вероятность. Ставим только при уверенности ≥ {PP_PROB_MIN:.0%}"),
           "Коэффициент": st.column_config.NumberColumn(
               "Коэффициент", format="%.2f", step=0.05, min_value=1.0, max_value=99.0,
               help="Коэффициент БК на выбранную сторону (голы в большинстве)"),
@@ -1406,8 +1415,9 @@ with tab_board:
     st.rerun()
 
   st.markdown('<div class="note">Край п.п. и фильтр относятся только к победам. '
-              '«Голы в большинстве» — фаворит модели на каждый матч без фильтров; в «Коэффициент» впиши '
-              'коэффициент БК именно на эту сторону. Ручные коэффициенты общие для всех пользователей. '
+              f'«Голы в большинстве» — фаворит модели; в статистику идут только матчи с уверенностью '
+              f'≥ {PP_PROB_MIN:.0%} (помеченные «пропуск» не ставим). В «Коэффициент» впиши кэф БК '
+              'именно на эту сторону. Ручные коэффициенты общие для всех пользователей. '
               'Матч пропадает с доски в момент старта; прогноз и линия фиксируются в журнале.</div>',
               unsafe_allow_html=True)
 
@@ -1427,10 +1437,17 @@ with tab_stats:
     export_name = "khl_bets.csv"
   else:
     st.markdown(
-        f'<div class="note">Голы в большинстве: <b>без фильтров</b> — ставка {STAKE:.0f} ₽ на фаворита модели. '
-        f'Учитываются <b>только матчи, стартовавшие сегодня ({today_str}) или позже</b>, и только те, '
-        f'где введён коэффициент БК. Счёт — только голы в большинстве. '
+        f'<div class="note">Голы в большинстве: ставка {STAKE:.0f} ₽ на фаворита модели '
+        f'при уверенности <b>≥ {PP_PROB_MIN:.0%}</b> (порог подтверждён на двух срезах сезона). '
+        f'Учитываются только матчи, стартовавшие сегодня ({today_str}) или позже, и только с введённым '
+        f'коэффициентом. Счёт — только голы в большинстве. '
         f'<b>Ничья по голам в большинстве = проигрыш.</b></div>',
+        unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="note">Безубыточный коэффициент по исследованию сезона: '
+        f'<b>{PP_BE_LOSS:.2f}</b> при «ничья = проигрыш» и <b>{PP_BE_REFUND:.2f}</b> при «ничья = возврат». '
+        f'Если кэф БК ниже {PP_BE_LOSS:.2f}, а ничья засчитывается как проигрыш — рынок убыточен; '
+        f'проверь правило расчёта ничьей в росписи.</div>',
         unsafe_allow_html=True)
     bets = settled_pp_bets(games) if not games.empty else []
     cols = PP_COLS
@@ -1499,9 +1516,9 @@ with tab_stats:
       st.info("Пока нет рассчитанных ставок. Результаты появятся после финиша матчей, по которым "
               "заранее зафиксированы прогноз и линия (край > 4.5 п.п., вероятность ≥ 45%).")
     else:
-      st.info(f"Сегодня ({today_str}) ещё нет завершённых матчей с введённым коэффициентом по голам "
-              "в большинстве. Впиши коэффициент в колонку «Коэффициент» на value-доске до старта — "
-              "после финиша матч появится здесь. Старые матчи в этот расчёт не попадают.")
+      st.info(f"Сегодня ({today_str}) ещё нет завершённых матчей с уверенностью ≥ {PP_PROB_MIN:.0%} "
+              "и введённым коэффициентом. Впиши кэф в колонку «Коэффициент» на value-доске до старта "
+              "(строки с пометкой «пропуск» не ставим) — после финиша матч появится здесь.")
 
 with tab_live:
   st.caption("Интерактивный 2D-трекер: табло с PP и счётом по периодам, площадка, таймеры удалений "
