@@ -160,7 +160,7 @@ def load_journal():
 
 def save_journal(new_rows):
   """new_rows: список dict(game_id, p_h, p_a, oh, od, oa, mh, ma).
-  Храним ПЕРВЫЙ предматчевый снимок на матч — история не должна переписываться."""
+  Храним ПЕРВЫЙ предматчевый снимок на матч — история не переписывается."""
   rows = load_journal()
   added = [r for r in new_rows if int(r["game_id"]) not in rows]
   if not added:
