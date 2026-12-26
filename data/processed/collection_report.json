@@ -25,16 +25,16 @@
     }
   ],
   "games_total": 2278,
-  "games_finished": 1949,
-  "games_with_details": 1949,
+  "games_finished": 1953,
+  "games_with_details": 1953,
   "rows": {
-    "goals": 10566,
-    "penalties": 13530,
-    "team_game_stats": 3898,
-    "player_game_stats": 84025,
-    "play_by_play": 89771
+    "goals": 10585,
+    "penalties": 13553,
+    "team_game_stats": 3906,
+    "player_game_stats": 84200,
+    "play_by_play": 89972
   },
-  "generated_at_utc": "2026-12-26T08:23:32.282536+00:00",
+  "generated_at_utc": "2026-12-26T16:37:39.235754+00:00",
   "notes": [
     "Ситуация гола (EV/PP/SH/EN/SO) определяется эвристикой по status/status_abbr; сырые значения сохранены в goals.csv.",
     "Буллиты (SO) не включены в индивидуальную статистику игроков и в goals_no_so команд.",
@@ -43,5 +43,5 @@
     "All-Star и матчи вне клубов стадии исключены из календаря по списку teams_v2.json.",
     "API неофициальный: при изменении формата сырые JSON в data/raw/ позволят адаптировать парсер."
   ],
-  "odds": 1751
+  "odds": 1754
 }
