@@ -47,7 +47,9 @@ PP_BE_LOSS = 2.75
 PP_BE_REFUND = 1.43
 POSS_HOME = "#22c55e"
 POSS_AWAY = "#ef4444"
+CATCHUP_HOURS = 72          # окно догона статусов из API: трое суток, а не 10 часов
 CLOCK_ANCHOR = {}
+FINISHED_CACHE = {}         # подтверждённые финиши не запрашиваем повторно
 
 TEAM_COLORS = {
     "Сибирь": "#0b57d0", "Амур": "#f97316", "СКА": "#d0021b", "ЦСКА": "#c8102e",
@@ -958,16 +960,22 @@ def fresh_event(gid):
 
 @st.cache_data(ttl=60, show_spinner=False)
 def recent_finish_updates():
+  """Догон статусов из API за CATCHUP_HOURS часов. Подтверждённые финиши кэшируются
+  в процессе и повторно не запрашиваются, поэтому широкое окно не тормозит страницу."""
   now = datetime.now(timezone.utc)
   g = read_csv(GAMES, ["start_at_utc"])
   if g.empty:
     return {}
   g["start_at_utc"] = pd.to_datetime(g["start_at_utc"], utc=True)
   cand = g[(g["state"] != "finished") & (g["start_at_utc"] <= now) &
-           (g["start_at_utc"] >= now - timedelta(hours=10))]
+           (g["start_at_utc"] >= now - timedelta(hours=CATCHUP_HOURS))]
   out = {}
   for r in cand.itertuples(index=False):
-    ev = fetch_event(int(r.game_id))
+    gid = int(r.game_id)
+    if gid in FINISHED_CACHE:
+      out[gid] = FINISHED_CACHE[gid]
+      continue
+    ev = fetch_event(gid)
     if not ev:
       continue
     state = str(ev.get("game_state_key") or ev.get("state") or "").lower()
@@ -983,9 +991,16 @@ def recent_finish_updates():
     if h is None:
       ta, tb = ev.get("team_a") or {}, ev.get("team_b") or {}
       h, a = ta.get("score"), tb.get("score")
-    per = ev.get("period") or 0
-    out[int(r.game_id)] = {"state": "finished", "score_h": h, "score_a": a,
-                           "went_ot": 1 if per >= 4 else 0, "went_so": 1 if per >= 5 else 0}
+    try:
+      per = int(ev.get("period") or 0)
+    except (TypeError, ValueError):
+      per = 0
+    upd = {"state": "finished", "score_h": h, "score_a": a,
+           "went_ot": 1 if per >= 4 else 0, "went_so": 1 if per >= 5 else 0}
+    if h is not None and a is not None:
+      upd["home_win"] = 1 if h > a else 0
+    FINISHED_CACHE[gid] = upd
+    out[gid] = upd
   return out
 
 
@@ -1197,11 +1212,11 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
 
 
 def settled_pp_bets(games_eff):
-  """Голы в большинстве. Ставка существует, если введён коэффициент — и только это
-  является условием попадания в статистику. Сторона и вероятность берутся из фиксации,
-  сделанной при вводе (pp_side / pp_prob); NOTHING пересчитывается по свежей модели,
-  поэтому обновления refresh больше не могут убрать вчерашнюю ставку.
-  Наследие (коэффициент введён до фиксации): сторона = та, для которой введён кэф.
+  """Голы в большинстве. Ставка существует, если введён коэффициент — это единственное
+  условие попадания в статистику. Сторона и вероятность берутся из фиксации при вводе
+  (pp_side / pp_prob) и не пересчитываются: refresh и переобучение модели не могут
+  ни убрать ставку, ни перевернуть её сторону.
+  Наследие (ввод до фиксации): сторона = та, для которой заполнен коэффициент.
   Счёт по большинству: team_game_stats.csv -> карточка API -> 0:0 (ничья = проигрыш)."""
   scores = pp_goals_map()
   man = load_manual()
@@ -1447,7 +1462,7 @@ with tab_board:
 
   st.markdown('<div class="note">Край п.п. и фильтр относятся только к победам. '
               f'«Голы в большинстве» — фаворит модели; ставить стоит при уверенности '
-              f'≥ {PP_PROB_MIN:.0%} (строки «пропуск» — не рекомендуем). Введённый коэффициент '
+              f'≥ {PP_PROB_MIN:.0%} (строки «пропуск» не рекомендуем). Введённый коэффициент '
               'навсегда привязывается к стороне и вероятности на момент ввода: последующие '
               'обновления модели и refresh не меняют и не удаляют такую ставку. '
               'Матч пропадает с доски в момент старта; прогноз и линия фиксируются в журнале.</div>',
@@ -1467,9 +1482,8 @@ with tab_stats:
   else:
     st.markdown(
         f'<div class="note">Голы в большинстве: ставка {STAKE:.0f} ₽. Показываются <b>все завершённые '
-        f'матчи с введённым коэффициентом</b> — сторона и вероятность берутся из фиксации в момент '
-        f'ввода и не пересчитываются, поэтому обновления модели и refresh не убирают ставки из истории. '
-        f'Порог {PP_PROB_MIN:.0%} — рекомендация на доске, а не фильтр истории. '
+        f'матчи с введённым коэффициентом</b>; сторона и вероятность берутся из фиксации при вводе '
+        f'и не пересчитываются. Порог {PP_PROB_MIN:.0%} — рекомендация на доске, а не фильтр истории. '
         f'Счёт по большинству: статистика команд → карточка API → 0:0. '
         f'<b>Ничья по голам в большинстве = проигрыш.</b></div>',
         unsafe_allow_html=True)

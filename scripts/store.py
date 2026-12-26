@@ -1,5 +1,4 @@
 # scripts/store.py — общее хранилище: ручные коэффициенты, фиксация стороны PP-ставки, журнал прогнозов.
-# На Cloud общее хранилище = файлы в GitHub-репозитории; локально без secrets — CSV на диске.
 import base64
 import io
 from pathlib import Path
@@ -60,10 +59,7 @@ def _parse_journal(text):
   if not text or not text.strip():
     return {}
   df = pd.read_csv(io.StringIO(text))
-  out = {}
-  for _, r in df.iterrows():
-    out[int(r["game_id"])] = {k: _f(r.get(k)) for k in JFIELDS}
-  return out
+  return {int(r["game_id"]): {k: _f(r.get(k)) for k in JFIELDS} for _, r in df.iterrows()}
 
 
 def _serialize_journal(rows):
@@ -159,8 +155,7 @@ def load_journal():
 
 
 def save_journal(new_rows):
-  """new_rows: список dict(game_id, p_h, p_a, oh, od, oa, mh, ma).
-  Храним ПЕРВЫЙ предматчевый снимок на матч — история не переписывается."""
+  """Храним ПЕРВЫЙ предматчевый снимок на матч — история не переписывается."""
   rows = load_journal()
   added = [r for r in new_rows if int(r["game_id"]) not in rows]
   if not added:

@@ -1,8 +1,8 @@
-# .github/workflows/refresh.yml — частое обновление, чтобы результаты/архив/статистика не отставали
+# .github/workflows/refresh.yml — часто и без зависимости от внешних скриптов-хелперов
 name: refresh
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 permissions:
   contents: write
@@ -20,9 +20,38 @@ jobs:
           path: data/raw
           key: khl-raw-${{ github.run_id }}
           restore-keys: khl-raw-
-      - run: python scripts/prune_cache.py
-      - name: parser (all seasons; old from cache, current re-fetched)
-        run: python scripts/khl_parser.py --seasons 2025 2026 2027 --stages regular
+      - name: prune stale caches (inline, no helper file needed)
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import pandas as pd
+          root = Path(".")
+          raw = root / "data" / "raw"
+          games = root / "data" / "processed" / "games.csv"
+          removed = 0
+          if raw.exists() and games.exists():
+            g = pd.read_csv(games)
+            season = g["season_end_year"].max() if "season_end_year" in g.columns else None
+            sub = g if season is None else g[g["season_end_year"] == season]
+            for r in sub.itertuples(index=False):
+              p = raw / f"event_{int(r.game_id)}.json"
+              if not p.exists():
+                continue
+              try:
+                ev = json.loads(p.read_text(encoding="utf-8"))
+                ev = ev.get("event", ev)
+              except Exception:
+                ev = {}
+              state = str(ev.get("game_state_key") or ev.get("state") or "").lower()
+              if "finished" not in state:
+                p.unlink()
+                removed += 1
+            for f in raw.glob("schedule_*.json"):
+              f.unlink()
+          print(f"pruned {removed} non-finished caches + schedules")
+          PY
+      - run: python scripts/khl_parser.py --seasons 2025 2026 2027 --stages regular
       - run: python scripts/fetch_prematch_odds.py --horizon 14
       - run: python scripts/build_features.py
       - run: python scripts/train_model.py
@@ -32,8 +61,6 @@ jobs:
           git config user.email "bot@users.noreply.github.com"
           git add data/processed data/features models
           git reset -q data/processed/manual_odds.csv || true
-          git reset -q data/processed/manual_marks.csv || true
-          git reset -q data/processed/manual_bets.csv || true
           git reset -q data/processed/pred_journal.csv || true
           git commit -m "data refresh" || echo "no changes"
           git pull --rebase origin main
