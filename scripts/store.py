@@ -1,4 +1,4 @@
-# scripts/store.py — общее хранилище: ручные коэффициенты, фиксация стороны PP-ставки, журнал прогнозов.
+# scripts/store.py — общее хранилище: ручные коэффициенты, фиксация сторон и фильтров, журнал прогнозов.
 import base64
 import io
 from pathlib import Path
@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROC = ROOT / "data" / "processed"
 MANUAL = PROC / "manual_odds.csv"
 JOURNAL = PROC / "pred_journal.csv"
-FIELDS = ("ml_home", "ml_away", "pp_home", "pp_away", "pp_side", "pp_prob")
+FIELDS = ("ml_home", "ml_away", "pp_home", "pp_away", "pp_side", "pp_prob", "dbl_odds", "dbl_flags")
 JFIELDS = ("p_h", "p_a", "oh", "od", "oa", "mh", "ma")
 API = "https://api.github.com"
 
@@ -36,6 +36,14 @@ def _side(v):
   return s if s in ("home", "away") else None
 
 
+def _flags(v):
+  s = str(v or "").strip().upper()
+  if not s or s in ("NAN", "NONE"):
+    return None
+  parts = [p.strip() for p in s.split(",") if p.strip() in ("E", "C", "I")]
+  return ",".join(parts) if parts else None
+
+
 def _parse_manual(text):
   if not text or not text.strip():
     return {}
@@ -46,6 +54,7 @@ def _parse_manual(text):
         "ml_home": _f(r.get("ml_home")), "ml_away": _f(r.get("ml_away")),
         "pp_home": _f(r.get("pp_home")), "pp_away": _f(r.get("pp_away")),
         "pp_side": _side(r.get("pp_side")), "pp_prob": _f(r.get("pp_prob")),
+        "dbl_odds": _f(r.get("dbl_odds")), "dbl_flags": _flags(r.get("dbl_flags")),
     }
   return out
 

@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -32,11 +33,13 @@ MODELS = ROOT / "models"
 BASE_API = "https://khl.api.webcaster.pro/api/khl_mobile"
 UA = {"User-Agent": "KHL/4.11.2 (iPhone; iOS 16.3; Scale/2.00)", "Accept": "application/json"}
 
+DBL_COL = "Дубль — нет"
 COLS = ["Дата", "Хозяева", "Гости", "П1 %", "П2 %", "ML П1", "ML П2", "Край п.п.", "Рекомендация",
-        "Голы в большинстве", "Коэффициент"]
-EDITABLE = ("ML П1", "ML П2", "Коэффициент")
+        "Голы в большинстве", "Коэффициент", DBL_COL]
+EDITABLE = ("ML П1", "ML П2", "Коэффициент", DBL_COL)
 BET_COLS = ["Дата", "Матч", "Счёт", "Рекомендация", "Край п.п.", "Результат ставки", "Итог"]
 PP_COLS = ["Дата", "Матч", "Счёт (PP)", "Рекомендация", "Край п.п.", "Результат ставки", "Итог"]
+DBL_COLS = ["Дата", "Матч", "Макс. голов игроком", "Кэф", "Фильтр", "Результат ставки", "Итог"]
 
 STAKE = 10.0
 EDGE_MIN = 4.5
@@ -45,11 +48,19 @@ ARCHIVE_EDGE = 0.0
 PP_PROB_MIN = 0.60
 PP_BE_LOSS = 2.75
 PP_BE_REFUND = 1.43
+
+DBL_N = 10
+DBL_MAX_GF = 2.5
+DBL_MAX_TOTAL = 5.0
+DBL_LOW_TEAMS = {"Амур", "Адмирал", "Нефтехимик", "ХК Сочи", "Сочи", "Лада"}
+DBL_FALLBACK = {"E": (93, 0.785, 1.27), "C": (167, 0.754, 1.33), "I": (67, 0.791, 1.26)}
+DBL_LABEL = {"E": "обе атаки ≤ 2.5", "C": "ожид. тотал ≤ 5.0", "I": "тотал ≤ 5.0 + ТМ-команда"}
+
 POSS_HOME = "#22c55e"
 POSS_AWAY = "#ef4444"
-CATCHUP_HOURS = 72          # окно догона статусов из API: трое суток, а не 10 часов
+CATCHUP_HOURS = 72
 CLOCK_ANCHOR = {}
-FINISHED_CACHE = {}         # подтверждённые финиши не запрашиваем повторно
+FINISHED_CACHE = {}
 
 TEAM_COLORS = {
     "Сибирь": "#0b57d0", "Амур": "#f97316", "СКА": "#d0021b", "ЦСКА": "#c8102e",
@@ -138,6 +149,15 @@ h1{background:linear-gradient(90deg,var(--cyan),var(--blue) 45%,var(--magenta));
 .gl .gt{color:var(--muted); font-size:.78rem}
 .gl .gs{margin-left:auto; color:var(--text); font-weight:800}
 .gl .empty{color:var(--muted); font-size:.83rem; padding:6px 2px}
+.dbl{border:1px solid var(--line); border-radius:12px; overflow:hidden; margin:6px 0 4px}
+.dbl table{width:100%; border-collapse:collapse; font-size:.85rem}
+.dbl thead th{background:var(--overlay); color:var(--muted); text-transform:uppercase;
+  font-size:.66rem; letter-spacing:.09em; padding:8px 10px; text-align:left}
+.dbl td{padding:7px 10px; border-top:1px solid rgba(29,58,82,.55)}
+.dbl tr:hover td{background:rgba(34,211,238,.06)}
+.dbl .f{color:var(--lime); font-weight:800; letter-spacing:.04em}
+.dbl .need{color:var(--amber); font-weight:800; font-family:ui-monospace,Menlo,monospace}
+.dbl .num{font-family:ui-monospace,Menlo,monospace; color:var(--text)}
 .feedwrap{max-height:540px; overflow:auto; border:1px solid var(--line); border-radius:12px;
   background:rgba(11,30,48,.65)}
 table.feed{width:100%; border-collapse:collapse; font-size:.86rem}
@@ -198,6 +218,25 @@ def fmt_pct(x):
 
 def fmt_pp(x):
   return f"{x:+.1f}" if isinstance(x, (int, float)) and pd.notna(x) else "—"
+
+
+def cell_text(v):
+  if v is None:
+    return ""
+  if isinstance(v, float) and pd.isna(v):
+    return ""
+  return str(v)
+
+
+def parse_odds_text(v):
+  s = cell_text(v).strip().replace(",", ".")
+  if not s or s.lower().startswith("пропуск"):
+    return None
+  try:
+    f = float(s)
+  except ValueError:
+    return None
+  return f if f > 1 else None
 
 
 def score_label(r):
@@ -960,8 +999,7 @@ def fresh_event(gid):
 
 @st.cache_data(ttl=60, show_spinner=False)
 def recent_finish_updates():
-  """Догон статусов из API за CATCHUP_HOURS часов. Подтверждённые финиши кэшируются
-  в процессе и повторно не запрашиваются, поэтому широкое окно не тормозит страницу."""
+  """Догон статусов из API за CATCHUP_HOURS часов; подтверждённые финиши кэшируются."""
   now = datetime.now(timezone.utc)
   g = read_csv(GAMES, ["start_at_utc"])
   if g.empty:
@@ -1094,6 +1132,27 @@ def prob_sources():
   return src
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def pp_prob_sources():
+  src = {}
+  pr = read_csv(PRED, ["date"])
+  if not pr.empty and "prob_pp_home_win" in pr.columns:
+    for r in pr.itertuples(index=False):
+      v = getattr(r, "prob_pp_home_win", None)
+      if pd.notna(v):
+        src[int(r.game_id)] = float(v)
+  mp = MODELS / "pp_home_win.joblib"
+  feat = read_csv(FEAT, ["date"])
+  if not feat.empty and mp.exists():
+    art = joblib.load(mp)
+    dn = feat[feat["target_home_win"].notna()]
+    if len(dn):
+      p = art["model"].predict_proba(dn[art["cols"]].fillna(0))[:, 1]
+      for gid, ph in zip(dn["game_id"], p):
+        src.setdefault(int(gid), float(ph))
+  return src
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def pp_goals_map():
   if not TGS.exists():
@@ -1159,6 +1218,179 @@ def pp_score_for(gid, scores):
   return (0, 0)
 
 
+def norm_player(s):
+  s = re.sub(r"[^А-Яа-яЁёA-Za-z\-\s]", " ", str(s or ""))
+  parts = [p for p in s.split() if len(p) > 1]
+  return " ".join(sorted(p.lower() for p in parts[:3]))
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def pbp_goal_authors():
+  """Авторы голов из текстовой ленты — работает и без кэша data/raw."""
+  out = {}
+  if not PBP.exists():
+    return out
+  pbp = pd.read_csv(PBP)
+  gcol = next((c for c in ("game_id", "match_id", "id") if c in pbp.columns), None)
+  tcol = next((c for c in ("text", "description", "event_text") if c in pbp.columns), None)
+  ycol = next((c for c in ("type", "event_type") if c in pbp.columns), None)
+  acol = next((c for c in ("author", "player", "scorer", "player_name") if c in pbp.columns), None)
+  if not gcol or not (tcol or acol):
+    return out
+  pat = re.compile(r"\d+\s*:\s*\d+\.?\s*(?:№?\s*\d+[.)]\s*)?([А-ЯЁ][а-яё\-]+\s+[А-ЯЁ][а-яё\-]+)")
+  for r in pbp.itertuples(index=False):
+    dd = r._asdict()
+    txt = str(dd.get(tcol) or "") if tcol else ""
+    typ = str(dd.get(ycol) or "").lower() if ycol else ""
+    low = txt.lower()
+    if not (typ in ("goal", "гол", "score") or low.startswith("гол")
+            or "изменение счет" in low or "забрасывает" in low or "забивает" in low):
+      continue
+    nm = dd.get(acol) if acol else None
+    if not nm:
+      m = pat.search(txt)
+      nm = m.group(1) if m else None
+    if nm:
+      out.setdefault(int(dd[gcol]), []).append(norm_player(nm))
+  return out
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def double_max(gid):
+  """Максимум голов одного игрока в матче; буллиты (5-й период) не считаются."""
+  gid = int(gid)
+  names = []
+  p = RAW / f"event_{gid}.json"
+  if p.exists():
+    try:
+      ev = json.loads(p.read_text(encoding="utf-8"))
+      ev = ev.get("event", ev) if isinstance(ev, dict) else {}
+      for gg in live_items(ev, "goals"):
+        try:
+          per = int(gg.get("period"))
+        except (TypeError, ValueError):
+          per = None
+        if per == 5:
+          continue
+        a = gg.get("author") or gg.get("player") or {}
+        nm = a.get("name") if isinstance(a, dict) else a
+        nm = nm or gg.get("scorer") or gg.get("player_name")
+        if nm:
+          names.append(norm_player(nm))
+    except Exception:
+      names = []
+  if not names:
+    names = pbp_goal_authors().get(gid, [])
+  return max(Counter(names).values()) if names else None
+
+
+def season_start_utc():
+  now = datetime.now(timezone.utc)
+  year = now.year if now.month >= 7 else now.year - 1
+  return pd.Timestamp(f"{year}-07-01", tz="UTC")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def team_rolling():
+  """Средние забитые и тотал за последние DBL_N матчей команды (для будущих матчей)."""
+  g = read_csv(GAMES, ["start_at_utc"])
+  if g.empty:
+    return pd.DataFrame(columns=["gf", "tot"])
+  g["start_at_utc"] = pd.to_datetime(g["start_at_utc"], utc=True)
+  fin = g[g["state"] == "finished"].dropna(subset=["score_h", "score_a"]).sort_values("start_at_utc")
+  rows = []
+  for r in fin.itertuples(index=False):
+    rows.append((r.home_team, r.start_at_utc, int(r.game_id), int(r.score_h)))
+    rows.append((r.away_team, r.start_at_utc, int(r.game_id), int(r.score_a)))
+  if not rows:
+    return pd.DataFrame(columns=["gf", "tot"])
+  h = pd.DataFrame(rows, columns=["team", "ts", "gid", "gf"]).sort_values(["team", "ts"])
+  h["tot"] = h.groupby("gid")["gf"].transform("sum")
+  return h.groupby("team").tail(DBL_N).groupby("team")[["gf", "tot"]].mean()
+
+
+def dbl_flags(home, away, tr):
+  """Флаги фильтров «Дубль — нет»: E — слабые атаки, C — низкий тотал, I — C + ТМ-команда."""
+  if tr.empty or home not in tr.index or away not in tr.index:
+    return [], None, None
+  et = (float(tr.loc[home, "tot"]) + float(tr.loc[away, "tot"])) / 2
+  mg = max(float(tr.loc[home, "gf"]), float(tr.loc[away, "gf"]))
+  low = home in DBL_LOW_TEAMS or away in DBL_LOW_TEAMS
+  flags = []
+  if mg <= DBL_MAX_GF:
+    flags.append("E")
+  if et <= DBL_MAX_TOTAL:
+    flags.append("C")
+  if et <= DBL_MAX_TOTAL and low:
+    flags.append("I")
+  return flags, et, mg
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def dbl_dataset():
+  """История «Дубль — нет» за текущий сезон с предматчевыми признаками (shift)."""
+  g = read_csv(GAMES, ["start_at_utc"])
+  if g.empty:
+    return pd.DataFrame()
+  g["start_at_utc"] = pd.to_datetime(g["start_at_utc"], utc=True)
+  fin = g[g["state"] == "finished"].dropna(subset=["score_h", "score_a"]).sort_values("start_at_utc")
+  rows = []
+  for r in fin.itertuples(index=False):
+    rows.append((r.home_team, r.start_at_utc, int(r.game_id), int(r.score_h)))
+    rows.append((r.away_team, r.start_at_utc, int(r.game_id), int(r.score_a)))
+  if not rows:
+    return pd.DataFrame()
+  h = pd.DataFrame(rows, columns=["team", "ts", "gid", "gf"]).sort_values(["team", "ts"]).reset_index(drop=True)
+  h["tot"] = h.groupby("gid")["gf"].transform("sum")
+  grp = h.groupby("team", sort=False)
+  for c in ("gf", "tot"):
+    h[f"{c}_m"] = grp[c].transform(lambda s: s.shift(1).rolling(DBL_N, min_periods=3).mean())
+  cur = fin[fin["start_at_utc"] >= season_start_utc()]
+  sub = h[h.gid.isin(cur.game_id)]
+  hh = sub.drop_duplicates("gid", keep="first").set_index("gid")
+  ha = sub.drop_duplicates("gid", keep="last").set_index("gid")
+  out = []
+  for r in cur.itertuples(index=False):
+    gid = int(r.game_id)
+    total = int(r.score_h) + int(r.score_a)
+    mx = double_max(gid)
+    if mx is None:
+      if total > 1:
+        continue
+      mx = total
+    et = (hh["tot_m"].get(gid, float("nan")) + ha["tot_m"].get(gid, float("nan"))) / 2
+    mg = max(hh["gf_m"].get(gid, float("nan")), ha["gf_m"].get(gid, float("nan")))
+    out.append({"gid": gid, "date": r.start_at_utc, "home": r.home_team, "away": r.away_team,
+                "double": mx >= 2, "exp_total": et, "max_gf": mg,
+                "low_team": r.home_team in DBL_LOW_TEAMS or r.away_team in DBL_LOW_TEAMS})
+  return pd.DataFrame(out)
+
+
+def dbl_filter_stats():
+  """n / винрейт / безубыточный кэф по флагам — из фактических данных сезона."""
+  d = dbl_dataset()
+  if d.empty:
+    return {k: {"n": v[0], "p": v[1], "be": v[2]} for k, v in DBL_FALLBACK.items()}
+  masks = {"E": d.max_gf <= DBL_MAX_GF,
+           "C": d.exp_total <= DBL_MAX_TOTAL,
+           "I": (d.exp_total <= DBL_MAX_TOTAL) & d.low_team}
+  out = {}
+  for k, m in masks.items():
+    x = d[m.fillna(False)]
+    n = len(x)
+    if n < 20:
+      out[k] = {"n": DBL_FALLBACK[k][0], "p": DBL_FALLBACK[k][1], "be": DBL_FALLBACK[k][2]}
+      continue
+    p = float((~x.double).mean())
+    out[k] = {"n": n, "p": p, "be": (1 / p) if p else float("inf")}
+  return out
+
+
+def dbl_min_odds(flags, stats):
+  vals = [stats[f]["be"] for f in flags if f in stats]
+  return max(vals) if vals else None
+
+
 def odds_for(gid, journal, odds_df):
   j = journal.get(gid) or {}
   if j.get("oh") and j.get("oa"):
@@ -1212,14 +1444,11 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
 
 
 def settled_pp_bets(games_eff):
-  """Голы в большинстве. Ставка существует, если введён коэффициент — это единственное
-  условие попадания в статистику. Сторона и вероятность берутся из фиксации при вводе
-  (pp_side / pp_prob) и не пересчитываются: refresh и переобучение модели не могут
-  ни убрать ставку, ни перевернуть её сторону.
-  Наследие (ввод до фиксации): сторона = та, для которой заполнен коэффициент.
-  Счёт по большинству: team_game_stats.csv -> карточка API -> 0:0 (ничья = проигрыш)."""
+  """Голы в большинстве: ставка существует, если введён коэффициент.
+  Сторона и вероятность — из фиксации при вводе; история не пересчитывается."""
   scores = pp_goals_map()
   man = load_manual()
+  probs = pp_prob_sources()
   out = []
   fin = games_eff[games_eff["state"] == "finished"]
   for r in fin.itertuples(index=False):
@@ -1242,14 +1471,47 @@ def settled_pp_bets(games_eff):
     if not (isinstance(odds_val, (int, float)) and pd.notna(odds_val) and odds_val > 1):
       continue
     ps = m.get("pp_prob")
+    if ps is None:
+      p = probs.get(gid)
+      ps = (float(p) if side == "home" else 1.0 - float(p)) if p is not None else None
     h, a = pp_score_for(gid, scores)
     win = (h > a) if side == "home" else (a > h)
-    edge = (float(ps) - 1.0 / float(odds_val)) * 100 if ps is not None else None
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": f"{h}:{a}",
-                "side": side, "odds": float(odds_val), "edge": edge,
+                "side": side, "odds": float(odds_val),
+                "edge": (float(ps) - 1.0 / float(odds_val)) * 100 if ps is not None else None,
                 "rec": f"{'П1' if side == 'home' else 'П2'} за {odds_val:.2f}",
                 "win": bool(win), "profit": STAKE * (odds_val - 1) if win else -STAKE})
+  return out
+
+
+def settled_double_bets(games_eff):
+  """«Дубль — нет»: считаем автоматически все сыгранные матчи с введённым кэфом.
+  Выигрыш — ни один игрок не забил 2+ шайбы (буллиты не в счёт)."""
+  man = load_manual()
+  out = []
+  fin = games_eff[games_eff["state"] == "finished"]
+  for r in fin.itertuples(index=False):
+    gid = int(r.game_id)
+    m = man.get(gid, {})
+    o = m.get("dbl_odds")
+    if not (isinstance(o, (int, float)) and pd.notna(o) and o > 1):
+      continue
+    total = (int(r.score_h) + int(r.score_a)) if pd.notna(r.score_h) and pd.notna(r.score_a) else None
+    mx = double_max(gid)
+    if mx is None and total is not None and total <= 1:
+      mx = total
+    flags = m.get("dbl_flags") or "—"
+    if mx is None:
+      out.append({"date": r.start_at_utc, "gid": gid,
+                  "match": f"{r.home_team} — {r.away_team}", "max_goals": None,
+                  "odds": float(o), "flags": flags, "win": False, "profit": None})
+      continue
+    win = mx < 2
+    out.append({"date": r.start_at_utc, "gid": gid,
+                "match": f"{r.home_team} — {r.away_team}", "max_goals": int(mx),
+                "odds": float(o), "flags": flags, "win": bool(win),
+                "profit": STAKE * (float(o) - 1) if win else -STAKE})
   return out
 
 
@@ -1316,7 +1578,7 @@ st.session_state.setdefault("min_edge", 4.0)
 st.title("KHL Predictor")
 st.markdown('<span class="note">value-доска: наши калиброванные вероятности против линии Fonbet. '
             'Зелёным — сторона, где модель видит перевес над линией. '
-            'Ячейки ML П1 / ML П2 и «Коэффициент» (голы в большинстве) можно ввести вручную.</span>'
+            'Ячейки ML П1 / ML П2, «Коэффициент» (голы в большинстве) и «Дубль — нет» заполняются вручную.</span>'
             + (' <span class="badge warn">демо-данные: запусти scripts/refresh.py</span>' if demo else ''),
             unsafe_allow_html=True)
 
@@ -1345,7 +1607,11 @@ with tab_board:
   view = board[(board["state"] != "finished") & (starts > pd.Timestamp.now(tz="UTC"))]
   view = view.sort_values("date").reset_index(drop=True)
 
+  tr = team_rolling()
+  dstats = dbl_filter_stats()
+
   disp_rows, gids, snapshots, pp_sides, pp_probs = [], [], [], [], []
+  dbl_flag_list, dbl_watch = [], []
   date_src = view["start_at_utc"] if "start_at_utc" in view.columns else pd.to_datetime(view["date"])
   dates = pd.to_datetime(date_src).dt.strftime("%d.%m %H:%M").tolist()
   for i, r in enumerate(view.itertuples(index=False)):
@@ -1392,6 +1658,18 @@ with tab_board:
     else:
       pp_side, pp_prob, pp_text, pp_odds = None, None, "—", None
 
+    flags, et, mg = dbl_flags(r.home_team_name, r.away_team_name, tr)
+    dbl_flag_list.append(flags)
+    saved_dbl = man.get("dbl_odds")
+    if flags:
+      dbl_cell = f"{float(saved_dbl):.2f}" if isinstance(saved_dbl, (int, float)) and pd.notna(saved_dbl) else ""
+      need = dbl_min_odds(flags, dstats)
+      dbl_watch.append({"Матч": f"{r.home_team_name} — {r.away_team_name}", "Старт": dates[i],
+                        "ожид. тотал": et, "макс. атака": mg, "flags": flags, "need": need,
+                        "odds": saved_dbl})
+    else:
+      dbl_cell = "пропуск"
+
     gids.append(gid)
     pp_sides.append(pp_side)
     pp_probs.append(pp_prob)
@@ -1407,6 +1685,7 @@ with tab_board:
         "Рекомендация": rec_text,
         "Голы в большинстве": pp_text,
         "Коэффициент": float(pp_odds) if isinstance(pp_odds, (int, float)) and pd.notna(pp_odds) else None,
+        DBL_COL: dbl_cell,
     })
 
   if snapshots:
@@ -1427,8 +1706,11 @@ with tab_board:
               help=f"Фаворит модели и его вероятность. Ставим только при уверенности ≥ {PP_PROB_MIN:.0%}"),
           "Коэффициент": st.column_config.NumberColumn(
               "Коэффициент", format="%.2f", step=0.05, min_value=1.0, max_value=99.0,
-              help="Коэффициент БК на сторону из колонки «Голы в большинстве»; "
-                   "сторона и вероятность фиксируются в момент ввода"),
+              help="Коэффициент БК на выбранную сторону (голы в большинстве)"),
+          DBL_COL: st.column_config.TextColumn(
+              DBL_COL, width="small",
+              help="«пропуск» — матч не проходит фильтры. Пусто — впиши кэф БК на «Дубль — нет»; "
+                   "фильтр зафиксируется в момент ввода, результат посчитается автоматически."),
       })
 
   changed = False
@@ -1453,23 +1735,64 @@ with tab_board:
         upd[field] = None
         upd["pp_side"] = None
         upd["pp_prob"] = None
+    old_t, new_t = cell_text(disp[DBL_COL].iloc[i]), cell_text(edited[DBL_COL].iloc[i])
+    if old_t.strip() != new_t.strip():
+      if dbl_flag_list[i]:
+        val = parse_odds_text(new_t)
+        upd["dbl_odds"] = val
+        upd["dbl_flags"] = ",".join(dbl_flag_list[i]) if val else None
+      changed = True
     if upd:
       save_manual(gids[i], {**manual.get(gids[i], {}), **upd})
       changed = True
   if changed:
-    st.toast("Коэффициенты сохранены — сторона и вероятность ставки зафиксированы")
+    st.toast("Сохранено — коэффициенты и фильтры зафиксированы")
     st.rerun()
 
   st.markdown('<div class="note">Край п.п. и фильтр относятся только к победам. '
-              f'«Голы в большинстве» — фаворит модели; ставить стоит при уверенности '
-              f'≥ {PP_PROB_MIN:.0%} (строки «пропуск» не рекомендуем). Введённый коэффициент '
-              'навсегда привязывается к стороне и вероятности на момент ввода: последующие '
-              'обновления модели и refresh не меняют и не удаляют такую ставку. '
-              'Матч пропадает с доски в момент старта; прогноз и линия фиксируются в журнале.</div>',
+              f'«Голы в большинстве» — фаворит модели; ставить стоит при уверенности ≥ {PP_PROB_MIN:.0%}. '
+              f'«{DBL_COL}»: <b>пропуск</b> — фильтры не выполнены, пусто — впиши кэф БК. '
+              'Введённые значения навсегда привязываются к стороне/фильтру на момент ввода: '
+              'обновления модели и refresh не меняют и не удаляют такие ставки.</div>',
               unsafe_allow_html=True)
 
+  with st.expander(f"🎯 {DBL_COL}: матчи, прошедшие фильтры ({len(dbl_watch)})", expanded=bool(dbl_watch)):
+    if not dbl_watch:
+      st.markdown('<div class="note">Среди ближайших матчей ни один не проходит фильтры '
+                  f'(обе атаки ≤ {DBL_MAX_GF} или ожидаемый тотал ≤ {DBL_MAX_TOTAL}).</div>',
+                  unsafe_allow_html=True)
+    else:
+      body = ""
+      for w in dbl_watch:
+        need = w["need"]
+        odds = w["odds"]
+        if isinstance(odds, (int, float)) and pd.notna(odds) and need:
+          mark = "✅" if odds > need else "⚠️"
+          got = f"{mark} {odds:.2f}"
+        elif isinstance(odds, (int, float)) and pd.notna(odds):
+          got = f"{odds:.2f}"
+        else:
+          got = "—"
+        body += (f'<tr><td>{esc(w["Матч"])}</td><td class="num">{esc(w["Старт"])}</td>'
+                 f'<td class="num">{w["ожид. тотал"]:.2f}</td>'
+                 f'<td class="num">{w["макс. атака"]:.2f}</td>'
+                 f'<td class="f">{esc(",".join(w["flags"]))}</td>'
+                 f'<td class="need">{need:.2f}</td><td class="num">{got}</td></tr>')
+      st.markdown('<div class="dbl"><table><thead><tr>'
+                  '<th>Матч</th><th>Старт</th><th>ожид. тотал</th><th>макс. атака</th>'
+                  '<th>фильтры</th><th>кэф не ниже</th><th>твой кэф</th>'
+                  f'</tr></thead><tbody>{body}</tbody></table></div>', unsafe_allow_html=True)
+      st.markdown('<div class="note">E — обе атаки ≤ 2.5 гола за 10 матчей · C — ожидаемый тотал ≤ 5.0 · '
+                  'I — C и в матче есть ТМ-команда. «кэф не ниже» — безубыточный коэффициент '
+                  'по фактическим данным сезона; ✅ если твой кэф выше него.</div>',
+                  unsafe_allow_html=True)
+      fstats = " · ".join(f"{k}: {dstats[k]['p']:.1%} при {dstats[k]['n']} матчах → кэф {dstats[k]['be']:.2f}"
+                          for k in ("E", "C", "I") if k in dstats)
+      st.markdown(f'<div class="note">{esc(fstats)}</div>', unsafe_allow_html=True)
+
 with tab_stats:
-  market = st.radio("Рынок", ["Победы", "Голы в большинстве"], horizontal=True, key="stats_market")
+  market = st.radio("Рынок", ["Победы", "Голы в большинстве", "Дубли"],
+                    horizontal=True, key="stats_market")
 
   if market == "Победы":
     st.markdown(
@@ -1479,22 +1802,37 @@ with tab_stats:
         unsafe_allow_html=True)
     bets = settled_bets(games, odds, EDGE_MIN, PROB_MIN) if not games.empty else []
     cols, score_head, export_name = BET_COLS, "Счёт", "khl_bets.csv"
-  else:
+  elif market == "Голы в большинстве":
     st.markdown(
-        f'<div class="note">Голы в большинстве: ставка {STAKE:.0f} ₽. Показываются <b>все завершённые '
-        f'матчи с введённым коэффициентом</b>; сторона и вероятность берутся из фиксации при вводе '
+        f'<div class="note">Голы в большинстве: ставка {STAKE:.0f} ₽. Показываются все завершённые '
+        f'матчи с введённым коэффициентом; сторона и вероятность берутся из фиксации при вводе '
         f'и не пересчитываются. Порог {PP_PROB_MIN:.0%} — рекомендация на доске, а не фильтр истории. '
         f'Счёт по большинству: статистика команд → карточка API → 0:0. '
         f'<b>Ничья по голам в большинстве = проигрыш.</b></div>',
         unsafe_allow_html=True)
     st.markdown(
         f'<div class="note">Безубыточный коэффициент по исследованию сезона: '
-        f'<b>{PP_BE_LOSS:.2f}</b> при «ничья = проигрыш» и <b>{PP_BE_REFUND:.2f}</b> при «ничья = возврат». '
-        f'Если кэф БК ниже {PP_BE_LOSS:.2f}, а ничья засчитывается как проигрыш — рынок убыточен; '
-        f'проверь правило расчёта ничьей в росписи.</div>',
+        f'<b>{PP_BE_LOSS:.2f}</b> при «ничья = проигрыш» и <b>{PP_BE_REFUND:.2f}</b> при «ничья = возврат».</div>',
         unsafe_allow_html=True)
     bets = settled_pp_bets(games) if not games.empty else []
     cols, score_head, export_name = PP_COLS, "Счёт (PP)", "khl_bets_pp.csv"
+  else:
+    ds = dbl_filter_stats()
+    base_d = dbl_dataset()
+    base_p = float((~base_d.double).mean()) if not base_d.empty else 0.668
+    st.markdown(
+        f'<div class="note">Дубли: ставка {STAKE:.0f} ₽ на <b>«Дубль — нет»</b> — ни один игрок '
+        f'не забивает 2+ шайбы (буллиты не считаются). Показываются все завершённые матчи '
+        f'с введённым кэфом; фильтр фиксируется в момент ввода и не пересчитывается. '
+        f'Результат считается автоматически по авторам голов.</div>',
+        unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="note">База сезона: без дубля {base_p:.1%} → безубыточный кэф {1 / base_p:.2f}. '
+        + " · ".join(f"{k} ({DBL_LABEL[k]}): {ds[k]['p']:.1%}, n={ds[k]['n']}, кэф {ds[k]['be']:.2f}"
+                     for k in ("E", "C", "I") if k in ds)
+        + '</div>', unsafe_allow_html=True)
+    bets = settled_double_bets(games) if not games.empty else []
+    cols, score_head, export_name = DBL_COLS, "Макс. голов игроком", "khl_bets_doubles.csv"
 
   bets.sort(key=lambda b: b["date"], reverse=True)
   money = [b for b in bets if b.get("profit") is not None]
@@ -1512,7 +1850,9 @@ with tab_stats:
               f'<div class="l">винрейт</div></div>', unsafe_allow_html=True)
   k4.markdown(f'<div class="kpi amber"><div class="v">{avg_odds:.2f}</div>'
               f'<div class="l">средний коэффициент</div></div>', unsafe_allow_html=True)
-  st.markdown(f'<div class="note">Ставок в расчёте: {n}</div>', unsafe_allow_html=True)
+  st.markdown(f'<div class="note">Ставок в расчёте: {n}'
+              + (f' · без данных об авторах: {n - nm}' if n - nm else '') + '</div>',
+              unsafe_allow_html=True)
 
   if n:
     if money:
@@ -1522,13 +1862,25 @@ with tab_stats:
         cum.append({"Дата": b["date"], "Накопленная прибыль": running})
       st.line_chart(pd.DataFrame(cum).set_index("Дата"), height=220,
                     color=["#22c55e" if profit >= 0 else "#ef4444"])
-    bdf = pd.DataFrame([{
-        "Дата": b["date"].strftime("%d.%m.%Y"),
-        "Матч": b["match"], score_head: b["score"], "Рекомендация": b["rec"],
-        "Край п.п.": fmt_pp(b["edge"]),
-        "Результат ставки": b["profit"] if b["profit"] is not None else float("nan"),
-        "Итог": "✅ выигрыш" if b["win"] else "❌ проигрыш",
-    } for b in bets], columns=cols)
+    if market == "Дубли":
+      records = [{
+          "Дата": b["date"].strftime("%d.%m.%Y"),
+          "Матч": b["match"],
+          score_head: b["max_goals"] if b["max_goals"] is not None else float("nan"),
+          "Кэф": b["odds"], "Фильтр": b["flags"],
+          "Результат ставки": b["profit"] if b["profit"] is not None else float("nan"),
+          "Итог": ("— нет данных" if b["profit"] is None
+                   else ("✅ без дубля" if b["win"] else "❌ дубль")),
+      } for b in bets]
+    else:
+      records = [{
+          "Дата": b["date"].strftime("%d.%m.%Y"),
+          "Матч": b["match"], score_head: b["score"], "Рекомендация": b["rec"],
+          "Край п.п.": fmt_pp(b["edge"]),
+          "Результат ставки": b["profit"] if b["profit"] is not None else float("nan"),
+          "Итог": "✅ выигрыш" if b["win"] else "❌ проигрыш",
+      } for b in bets]
+    bdf = pd.DataFrame(records, columns=cols)
 
 
     def bet_style(row):
@@ -1542,14 +1894,28 @@ with tab_stats:
             out.append("color:#bbf7d0; font-weight:700" if val >= 0
                        else "color:#fecaca; font-weight:700")
         elif col == "Итог":
-          out.append("color:#bbf7d0" if "выигрыш" in row[col] else "color:#fecaca")
+          if "выигрыш" in row[col] or "без дубля" in row[col]:
+            out.append("color:#bbf7d0; font-weight:700")
+          elif "нет данных" in row[col]:
+            out.append("color:#8fa8bd")
+          else:
+            out.append("color:#fecaca; font-weight:700")
+        elif col == "Макс. голов игроком":
+          val = row[col]
+          out.append("color:#fecaca; font-weight:800" if pd.notna(val) and val >= 2
+                     else ("color:#bbf7d0; font-weight:700" if pd.notna(val) else "color:#8fa8bd"))
+        elif col == "Фильтр":
+          out.append("color:#a3e635; font-weight:700")
         else:
           out.append("")
       return out
 
 
-    sty = (bdf.style.format({"Результат ставки": lambda x: "—" if pd.isna(x) else f"{x:+.2f}"})
-           .apply(bet_style, axis=1))
+    fmt_map = {"Результат ставки": lambda x: "—" if pd.isna(x) else f"{x:+.2f}"}
+    if market == "Дубли":
+      fmt_map["Макс. голов игроком"] = lambda x: "—" if pd.isna(x) else f"{int(x)}"
+      fmt_map["Кэф"] = lambda x: f"{x:.2f}"
+    sty = bdf.style.format(fmt_map).apply(bet_style, axis=1)
     st.dataframe(sty, use_container_width=True, hide_index=True, height=420)
     st.download_button("⬇ Экспорт ставок CSV", bdf.to_csv(index=False).encode("utf-8-sig"),
                        export_name, "text/csv")
@@ -1557,10 +1923,14 @@ with tab_stats:
     if market == "Победы":
       st.info("Пока нет рассчитанных ставок. Результаты появятся после финиша матчей, по которым "
               "заранее зафиксированы прогноз и линия (край > 4.5 п.п., вероятность ≥ 45%).")
-    else:
+    elif market == "Голы в большинстве":
       st.info("Пока нет завершённых матчей с введённым коэффициентом по голам в большинстве. "
               "Впиши кэф в колонку «Коэффициент» на value-доске до старта — сторона и вероятность "
-              "зафиксируются, и после финиша матч навсегда останется в этой статистике.")
+              "зафиксируются, и после финиша матч появится здесь.")
+    else:
+      st.info(f"Пока нет завершённых матчей с введённым кэфом «{DBL_COL}». На value-доске в этой '
+              'колонке пусто у матчей, прошедших фильтры — впиши туда коэффициент БК до старта. '
+              'После финиша результат посчитается сам по авторам голов.")
 
 with tab_live:
   st.caption("Интерактивный 2D-трекер: табло с PP и счётом по периодам, площадка, таймеры удалений "
@@ -1647,7 +2017,8 @@ with tab_match:
         h1.subheader(f"{row['home_team']} — {row['away_team']}")
         h2.metric("Счёт", score_label(row))
         h3.metric("Дата", row["start_at_utc"].strftime("%d.%m.%Y"))
-        h4.metric("Сезон", row["season"])
+        mx = double_max(gid)
+        h4.metric("Дубль", "есть" if mx is not None and mx >= 2 else ("нет" if mx is not None else "—"))
 
         st.markdown("#### 🎬 Видео матча")
         vcols = st.columns(2)
