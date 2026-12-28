@@ -1134,6 +1134,7 @@ def prob_sources():
 
 @st.cache_data(ttl=120, show_spinner=False)
 def pp_prob_sources():
+  """Резервная вероятность PP: предматчевый PRED важнее свежей модели."""
   src = {}
   pr = read_csv(PRED, ["date"])
   if not pr.empty and "prob_pp_home_win" in pr.columns:
@@ -1221,12 +1222,17 @@ def pp_score_for(gid, scores):
 def norm_player(s):
   s = re.sub(r"[^А-Яа-яЁёA-Za-z\-\s]", " ", str(s or ""))
   parts = [p for p in s.split() if len(p) > 1]
-  return " ".join(sorted(p.lower() for p in parts[:3]))
+  return " ".join(sorted(p.lower().replace("ё", "е") for p in parts[:2]))
+
+
+def _goal_score(value):
+  m = re.search(r"(?<!\d)(\d{1,2})\s*:\s*(\d{1,2})(?!\d)", str(value or ""))
+  return (int(m.group(1)), int(m.group(2))) if m else None
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def pbp_goal_authors():
-  """Авторы голов из текстовой ленты — работает и без кэша data/raw."""
+def pbp_goals_by_game():
+  """Голевые события ленты по матчам: счёт + автор + период, без потери строк."""
   out = {}
   if not PBP.exists():
     return out
@@ -1235,53 +1241,87 @@ def pbp_goal_authors():
   tcol = next((c for c in ("text", "description", "event_text") if c in pbp.columns), None)
   ycol = next((c for c in ("type", "event_type") if c in pbp.columns), None)
   acol = next((c for c in ("author", "player", "scorer", "player_name") if c in pbp.columns), None)
-  if not gcol or not (tcol or acol):
+  scol = next((c for c in ("score", "current_score") if c in pbp.columns), None)
+  pcol = next((c for c in ("period", "period_number") if c in pbp.columns), None)
+  if not gcol:
     return out
   pat = re.compile(r"\d+\s*:\s*\d+\.?\s*(?:№?\s*\d+[.)]\s*)?([А-ЯЁ][а-яё\-]+\s+[А-ЯЁ][а-яё\-]+)")
   for r in pbp.itertuples(index=False):
-    dd = r._asdict()
-    txt = str(dd.get(tcol) or "") if tcol else ""
-    typ = str(dd.get(ycol) or "").lower() if ycol else ""
+    d = r._asdict()
+    txt = str(d.get(tcol) or "") if tcol else ""
+    typ = str(d.get(ycol) or "").lower() if ycol else ""
     low = txt.lower()
     if not (typ in ("goal", "гол", "score") or low.startswith("гол")
-            or "изменение счет" in low or "забрасывает" in low or "забивает" in low):
+            or "изменение счет" in low or "изменение счёта" in low
+            or "забрасывает" in low or "забросил" in low or "забивает" in low):
       continue
-    nm = dd.get(acol) if acol else None
+    try:
+      per = int(d.get(pcol)) if pcol else None
+    except (TypeError, ValueError):
+      per = None
+    if per == 5:
+      continue
+    sc = _goal_score(d.get(scol)) if scol else None
+    if sc is None:
+      sc = _goal_score(txt)
+    if sc is None:
+      continue
+    nm = d.get(acol) if acol else None
     if not nm:
       m = pat.search(txt)
       nm = m.group(1) if m else None
-    if nm:
-      out.setdefault(int(dd[gcol]), []).append(norm_player(nm))
+    out.setdefault(int(d[gcol]), []).append({"score": sc, "author": nm, "period": per})
   return out
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def double_max(gid):
-  """Максимум голов одного игрока в матче; буллиты (5-й период) не считаются."""
-  gid = int(gid)
-  names = []
-  p = RAW / f"event_{gid}.json"
-  if p.exists():
+def raw_goals_by_game(gid):
+  p = RAW / f"event_{int(gid)}.json"
+  if not p.exists():
+    return []
+  try:
+    ev = json.loads(p.read_text(encoding="utf-8"))
+  except Exception:
+    return []
+  ev = ev.get("event", ev) if isinstance(ev, dict) else {}
+  out = []
+  for gg in live_items(ev, "goals"):
     try:
-      ev = json.loads(p.read_text(encoding="utf-8"))
-      ev = ev.get("event", ev) if isinstance(ev, dict) else {}
-      for gg in live_items(ev, "goals"):
-        try:
-          per = int(gg.get("period"))
-        except (TypeError, ValueError):
-          per = None
-        if per == 5:
-          continue
-        a = gg.get("author") or gg.get("player") or {}
-        nm = a.get("name") if isinstance(a, dict) else a
-        nm = nm or gg.get("scorer") or gg.get("player_name")
-        if nm:
-          names.append(norm_player(nm))
-    except Exception:
-      names = []
-  if not names:
-    names = pbp_goal_authors().get(gid, [])
-  return max(Counter(names).values()) if names else None
+      per = int(gg.get("period"))
+    except (TypeError, ValueError):
+      per = None
+    if per == 5:
+      continue
+    sc = _goal_score(gg.get("score") or gg.get("current_score") or gg.get("sscore"))
+    if sc is None:
+      continue
+    a = gg.get("author") or gg.get("player") or {}
+    nm = a.get("name") if isinstance(a, dict) else a
+    nm = nm or gg.get("scorer") or gg.get("player_name")
+    out.append({"score": sc, "author": nm, "period": per})
+  return out
+
+
+def double_facts(gid, score_h=None, score_a=None, went_so=None):
+  """Объединяет RAW и ленту по накопленному счёту; буллиты не считаются.
+  complete=True только если авторов найдено не меньше, чем голов в матче —
+  иначе результат не выдумывается."""
+  gid = int(gid)
+  by_score = {}
+  for rec in raw_goals_by_game(gid) + pbp_goals_by_game().get(gid, []):
+    cur = by_score.get(rec["score"])
+    if cur is None or (not cur.get("author") and rec.get("author")):
+      by_score[rec["score"]] = rec
+  names = [norm_player(r["author"]) for r in by_score.values() if r.get("author")]
+  found = len(names)
+  expected = None
+  if score_h is not None and score_a is not None and pd.notna(score_h) and pd.notna(score_a):
+    expected = int(score_h) + int(score_a) - (1 if went_so == 1 else 0)
+  counts = Counter(names)
+  return {"max_goals": max(counts.values()) if counts else None,
+          "found": found, "expected": expected,
+          "complete": expected is not None and found >= expected,
+          "authors": dict(counts)}
 
 
 def season_start_utc():
@@ -1310,7 +1350,7 @@ def team_rolling():
 
 
 def dbl_flags(home, away, tr):
-  """Флаги фильтров «Дубль — нет»: E — слабые атаки, C — низкий тотал, I — C + ТМ-команда."""
+  """E — слабые атаки, C — низкий ожидаемый тотал, I — C + ТМ-команда."""
   if tr.empty or home not in tr.index or away not in tr.index:
     return [], None, None
   et = (float(tr.loc[home, "tot"]) + float(tr.loc[away, "tot"])) / 2
@@ -1352,12 +1392,10 @@ def dbl_dataset():
   out = []
   for r in cur.itertuples(index=False):
     gid = int(r.game_id)
-    total = int(r.score_h) + int(r.score_a)
-    mx = double_max(gid)
-    if mx is None:
-      if total > 1:
-        continue
-      mx = total
+    facts = double_facts(gid, r.score_h, r.score_a, getattr(r, "went_so", None))
+    if not facts["complete"]:
+      continue
+    mx = int(facts["max_goals"])
     et = (hh["tot_m"].get(gid, float("nan")) + ha["tot_m"].get(gid, float("nan"))) / 2
     mg = max(hh["gf_m"].get(gid, float("nan")), ha["gf_m"].get(gid, float("nan")))
     out.append({"gid": gid, "date": r.start_at_utc, "home": r.home_team, "away": r.away_team,
@@ -1435,6 +1473,7 @@ def settled_bets(games_eff, odds_df, thr_edge, prob_min):
       continue
     home_won = r.score_h > r.score_a
     win = (side == "home" and home_won) or (side == "away" and not home_won)
+    # edge уже в процентных пунктах (пришёл из cands) — повторно не умножаем.
     out.append({"date": r.start_at_utc, "gid": gid,
                 "match": f"{r.home_team} — {r.away_team}", "score": score_label(r),
                 "side": side, "odds": odds_val, "edge": edge,
@@ -1486,8 +1525,9 @@ def settled_pp_bets(games_eff):
 
 
 def settled_double_bets(games_eff):
-  """«Дубль — нет»: считаем автоматически все сыгранные матчи с введённым кэфом.
-  Выигрыш — ни один игрок не забил 2+ шайбы (буллиты не в счёт)."""
+  """«Дубль — нет»: считаем все сыгранные матчи с введённым кэфом.
+  Выигрыш только если авторы известны для ВСЕХ голов матча; при нехватке
+  данных показываем «нет данных», а не ложный выигрыш."""
   man = load_manual()
   out = []
   fin = games_eff[games_eff["state"] == "finished"]
@@ -1497,19 +1537,18 @@ def settled_double_bets(games_eff):
     o = m.get("dbl_odds")
     if not (isinstance(o, (int, float)) and pd.notna(o) and o > 1):
       continue
-    total = (int(r.score_h) + int(r.score_a)) if pd.notna(r.score_h) and pd.notna(r.score_a) else None
-    mx = double_max(gid)
-    if mx is None and total is not None and total <= 1:
-      mx = total
+    facts = double_facts(gid, getattr(r, "score_h", None), getattr(r, "score_a", None),
+                         getattr(r, "went_so", None))
     flags = m.get("dbl_flags") or "—"
-    if mx is None:
+    if not facts["complete"]:
       out.append({"date": r.start_at_utc, "gid": gid,
                   "match": f"{r.home_team} — {r.away_team}", "max_goals": None,
                   "odds": float(o), "flags": flags, "win": False, "profit": None})
       continue
+    mx = int(facts["max_goals"])
     win = mx < 2
     out.append({"date": r.start_at_utc, "gid": gid,
-                "match": f"{r.home_team} — {r.away_team}", "max_goals": int(mx),
+                "match": f"{r.home_team} — {r.away_team}", "max_goals": mx,
                 "odds": float(o), "flags": flags, "win": bool(win),
                 "profit": STAKE * (float(o) - 1) if win else -STAKE})
   return out
@@ -1706,7 +1745,7 @@ with tab_board:
               help=f"Фаворит модели и его вероятность. Ставим только при уверенности ≥ {PP_PROB_MIN:.0%}"),
           "Коэффициент": st.column_config.NumberColumn(
               "Коэффициент", format="%.2f", step=0.05, min_value=1.0, max_value=99.0,
-              help="Коэффициент БК на выбранную сторону (голы в большинстве)"),
+              help="Коэффициент БК на сторону из колонки «Голы в большинстве»"),
           DBL_COL: st.column_config.TextColumn(
               DBL_COL, width="small",
               help="«пропуск» — матч не проходит фильтры. Пусто — впиши кэф БК на «Дубль — нет»; "
@@ -1824,7 +1863,7 @@ with tab_stats:
         f'<div class="note">Дубли: ставка {STAKE:.0f} ₽ на <b>«Дубль — нет»</b> — ни один игрок '
         f'не забивает 2+ шайбы (буллиты не считаются). Показываются все завершённые матчи '
         f'с введённым кэфом; фильтр фиксируется в момент ввода и не пересчитывается. '
-        f'Результат считается автоматически по авторам голов.</div>',
+        f'Результат считается автоматически по авторам голов и только когда известны все голы матча.</div>',
         unsafe_allow_html=True)
     st.markdown(
         f'<div class="note">База сезона: без дубля {base_p:.1%} → безубыточный кэф {1 / base_p:.2f}. '
@@ -2018,8 +2057,13 @@ with tab_match:
         h1.subheader(f"{row['home_team']} — {row['away_team']}")
         h2.metric("Счёт", score_label(row))
         h3.metric("Дата", row["start_at_utc"].strftime("%d.%m.%Y"))
-        mx = double_max(gid)
+        facts = double_facts(gid, row["score_h"], row["score_a"], row.get("went_so"))
+        mx = facts["max_goals"]
         h4.metric("Дубль", "есть" if mx is not None and mx >= 2 else ("нет" if mx is not None else "—"))
+        if not facts["complete"]:
+          st.markdown(f'<div class="note">Авторы голов распознаны не полностью: '
+                      f'{facts["found"]} из {facts["expected"]} — результат по дублю не рассчитывается.</div>',
+                      unsafe_allow_html=True)
 
         st.markdown("#### 🎬 Видео матча")
         vcols = st.columns(2)
